@@ -25,6 +25,9 @@ extern const char* binary_subgroup_buf;
 #endif
 #endif
 #ifndef MNN_OPENCL_BUFFER_CLOSED
+extern const char* conv_3d_tc_buf;
+#endif
+#ifndef MNN_OPENCL_BUFFER_CLOSED
 extern const char* winogradTransform_buf;
 #endif
 #ifndef MNN_OPENCL_BUFFER_CLOSED
@@ -204,6 +207,9 @@ const std::map<std::string, const char*> OpenCLProgramMap =
 #endif
 #endif
 #ifndef MNN_OPENCL_BUFFER_CLOSED
+  { "conv_3d_tc_buf", conv_3d_tc_buf },
+#endif
+#ifndef MNN_OPENCL_BUFFER_CLOSED
   { "winogradTransform_buf", winogradTransform_buf },
 #endif
 #ifndef MNN_OPENCL_BUFFER_CLOSED
@@ -370,6 +376,7 @@ const std::map<std::string, std::string> OpenCLProgramMd5Map =
   { "linear_attention_buf", "8085150a0989b4c21885422e92720fe9" },
   { "conv_3d_buf", "a2b1fea387ebf853c3b6f80807aebbcb" },
   { "binary_subgroup_buf", "8444f988543cd4a4d9b124442f02f999" },
+  { "conv_3d_tc_buf", "5129cea49fa465d77a255f55336966fb" },
   { "winogradTransform_buf", "efa5fda527fce5820ba48b90a4707fa7" },
   { "topkv2_buf", "df1be3cf447e7cbf9a0754dc66e7847b" },
   { "reduction_buf", "c16506adcebf7760a1a3c96ce0d386ee" },

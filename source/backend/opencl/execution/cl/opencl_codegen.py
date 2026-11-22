@@ -66,6 +66,7 @@ def opencl_codegen():
                         opencl_source_map += "\""+l+"\""
                         md5_orig_str += l
                     else:
+                        l = l.replace('\"', '\\"')  # asm() strings (conv_3d_tc_buf.cl)
                         l = l.replace('\t', '')
                         l = spaceReg.sub(' ', l)
                         l = l.replace(', ', ',')

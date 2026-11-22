@@ -196,6 +196,18 @@ OpenCLRuntime::OpenCLRuntime(int platformSize, int platformId, int deviceId, voi
                 mGpuType = OTHER;
                 mDeviceInfo = deviceName;
             }
+            // NVIDIA compute capability (cl_nv_device_attribute_query), for kernels
+            // that use inline PTX (tensor cores); 0 on every other device
+            if (deviceVendor.find("NVIDIA") != std::string::npos &&
+                getDeviceSupportsExtension(*(mFirstGPUDevicePtr.get()), "cl_nv_device_attribute_query")) {
+                cl_uint ccMajor = 0, ccMinor = 0;
+                if (clGetDeviceInfo((*mFirstGPUDevicePtr)(), 0x4000 /* CL_DEVICE_COMPUTE_CAPABILITY_MAJOR_NV */,
+                                    sizeof(ccMajor), &ccMajor, nullptr) == CL_SUCCESS &&
+                    clGetDeviceInfo((*mFirstGPUDevicePtr)(), 0x4001 /* CL_DEVICE_COMPUTE_CAPABILITY_MINOR_NV */,
+                                    sizeof(ccMinor), &ccMinor, nullptr) == CL_SUCCESS) {
+                    mNvComputeCapability = static_cast<int>(ccMajor * 10 + ccMinor);
+                }
+            }
             const std::string extensions = platforms[0].getInfo<CL_PLATFORM_EXTENSIONS>();
             bool isPriorityHint = (extensions.find("cl_khr_priority_hints") != std::string::npos);
             std::vector<cl_context_properties> context_properties;

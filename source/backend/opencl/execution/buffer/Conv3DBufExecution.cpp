@@ -17,9 +17,11 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <map>
 #include <tuple>
+#include <thread>
 #include <vector>
 
 namespace MNN {
@@ -51,6 +53,68 @@ static inline uint16_t float_to_half(float f) {
     }
 
     return static_cast<uint16_t>(sgn | (e << 10) | (m >> 13));
+}
+
+/* f(oc) for oc in [0, n), split over threads in contiguous chunks of 64
+ * output channels (whole cache lines of both packed layouts per thread).
+ * The packing loops below run once per layer at session creation and are
+ * otherwise single-threaded over ~140M weights for SIAM. */
+template <typename F>
+static void conv3d_parallel_for(int n, const F& f) {
+    const int hw = static_cast<int>(std::thread::hardware_concurrency());
+    const int chunk = std::max(64, ((n + std::max(1, std::min(hw, 16)) - 1) / std::max(1, std::min(hw, 16)) + 63) / 64 * 64);
+    const int nt = (n + chunk - 1) / chunk;
+    if (nt <= 1) {
+        for (int i = 0; i < n; ++i) {
+            f(i);
+        }
+        return;
+    }
+    std::vector<std::thread> pool;
+    for (int t = 0; t < nt; ++t) {
+        pool.emplace_back([&f, t, chunk, n]() {
+            for (int i = t * chunk; i < std::min(n, (t + 1) * chunk); ++i) {
+                f(i);
+            }
+        });
+    }
+    for (auto& th : pool) {
+        th.join();
+    }
+}
+
+/* fp32 -> fp16, round to nearest even, with subnormals (tensor-core weights) */
+static inline uint16_t float_to_half_rne(float f) {
+    uint32_t x;
+    memcpy(&x, &f, 4);
+    const uint32_t s = (x >> 16) & 0x8000;
+    const uint32_t a = x & 0x7fffffff;
+    if (a >= 0x7f800000) {
+        return static_cast<uint16_t>(s | 0x7c00 | (a > 0x7f800000 ? 0x200 : 0));
+    }
+    if (a >= 0x477ff000) {          /* rounds to >= 65520: overflow */
+        return static_cast<uint16_t>(s | 0x7c00);
+    }
+    if (a < 0x38800000) {           /* fp16 subnormal or zero */
+        if (a < 0x33000000) {
+            return static_cast<uint16_t>(s);
+        }
+        const int e = static_cast<int>(a >> 23);
+        const uint32_t m = (a & 0x7fffff) | 0x800000;
+        const int sh = 126 - e;     /* 14..24 */
+        uint32_t r = m >> sh;
+        const uint32_t rem = m & ((1u << sh) - 1), half = 1u << (sh - 1);
+        if (rem > half || (rem == half && (r & 1))) {
+            ++r;
+        }
+        return static_cast<uint16_t>(s | r);
+    }
+    uint32_t r = ((a >> 13) - (112u << 10));
+    const uint32_t rem = a & 0x1fff;
+    if (rem > 0x1000 || (rem == 0x1000 && (r & 1))) {
+        ++r;
+    }
+    return static_cast<uint16_t>(s | r);
 }
 
 Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
@@ -121,7 +185,7 @@ Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
     {
         const int Kvol = Kd * Kh * Kw;
 
-        for (int oc = 0; oc < Cout; ++oc) {
+        conv3d_parallel_for(Cout, [&](int oc) {
             for (int ic = 0; ic < Cin; ++ic) {
                 for (int kdi = 0; kdi < Kd; ++kdi) {
                     for (int khi = 0; khi < Kh; ++khi) {
@@ -152,7 +216,7 @@ Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
                     }
                 }
             }
-        }
+        });
     }
 
     mKernelBuffer.reset(new cl::Buffer(
@@ -222,6 +286,46 @@ Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
     }
 
     /* unit.kernel will be assigned per-encode. */
+    /* Tensor-core path: NVIDIA sm_70+ (the runtime reports the compute
+     * capability only for NVIDIA devices), fp32 buffers, Cin % 32 == 0,
+     * Cout % 32 == 0. MNN_CONV3D_TC=0 disables it. A kernel that fails to
+     * build leaves mTcBN = 0 and the fp32 kernels in use. */
+    static int s_tc = -1;
+    if (s_tc < 0) {
+        const char* e = std::getenv("MNN_CONV3D_TC");
+        s_tc = (e && e[0] == '0') ? 0 : 1;
+    }
+    const int nvsm = runtime->getNvComputeCapability();
+    if (s_tc && nvsm >= 70 && mOpenCLBackend->getPrecision() != BackendConfig::Precision_Low &&
+        Cin % 32 == 0 && Cout % 32 == 0) {
+        const int BN = (Cout % 64 == 0) ? 64 : 32, BK = 32;
+        std::set<std::string> tcOptions = {"-DMNN_NV_SM=" + std::to_string(nvsm), "-DBN=" + std::to_string(BN)};
+        mKernelTC = runtime->buildKernel("conv_3d_tc_buf", "conv_3d_buf_tc", tcOptions,
+                                         mOpenCLBackend->getPrecision());
+        if (mKernelTC != nullptr) {
+            const int Kvol = Kd * Kh * Kw, csteps = Cin / BK;
+            std::vector<uint16_t> w16(static_cast<size_t>(Cout) * Cin * Kvol);
+            conv3d_parallel_for(Cout, [&](int oc) {
+                for (int ic = 0; ic < Cin; ++ic) {
+                    for (int k = 0; k < Kvol; ++k) {
+                        const size_t step = static_cast<size_t>(oc / BN) * csteps * Kvol +
+                                            static_cast<size_t>(ic / BK) * Kvol + k;
+                        w16[(step * BK + ic % BK) * BN + oc % BN] =
+                            float_to_half_rne(w_host[(static_cast<size_t>(oc) * Cin + ic) * Kvol + k]);
+                    }
+                }
+            });
+            mKernelBuffer16.reset(new cl::Buffer(runtime->context(), CL_MEM_READ_WRITE, w16.size() * 2));
+            cl_int err = runtime->commandQueue().enqueueWriteBuffer(*mKernelBuffer16, CL_TRUE, 0, w16.size() * 2,
+                                                                    w16.data());
+            if (err == CL_SUCCESS) {
+                mTcBN = BN;
+            } else {
+                mKernelBuffer16.reset();
+            }
+        }
+    }
+
     unit.kernel = mKernelNC4;  /* default; onEncode may swap */
     mMaxWorkGroupSize = mMaxWGS_NC4;
 }
@@ -300,6 +404,30 @@ ErrorCode Conv3DBufExecution::onEncode(const std::vector<Tensor*>& inputs,
         const char* e = std::getenv("MNN_CONV3D_LEGACY");
         s_legacy = (e && e[0] == '1') ? 1 : 0;
     }
+    if (!use_nchw_kernel && mTcBN > 0) {
+        const int BM = 128, NT = 256;
+        const long vox = static_cast<long>(Dout) * Hout * Wout;
+        unit.kernel = mKernelTC;
+        uint32_t idx = 0;
+        cl_int ret = CL_SUCCESS;
+        ret |= unit.kernel->get().setArg(idx++, openCLBuffer(in));
+        ret |= unit.kernel->get().setArg(idx++, *mKernelBuffer16);
+        ret |= unit.kernel->get().setArg(idx++, *mBiasBuffer);
+        ret |= unit.kernel->get().setArg(idx++, openCLBuffer(out));
+        const int iargs[] = {Cinblk, Din, Hin, Win, Dout, Hout, Wout, mKernelD, mKernelH, mKernelW,
+                             mStrideD, mStrideH, mStrideW, mPadD, mPadH, mPadW};
+        for (int v : iargs) {
+            ret |= unit.kernel->get().setArg(idx++, v);
+        }
+        MNN_CHECK_CL_SUCCESS(ret, "setArg Conv3DBufExecution tc");
+        mGWS = {static_cast<uint32_t>(UP_DIV(vox, BM) * NT), static_cast<uint32_t>(Cout / mTcBN), 1};
+        mLWS = {static_cast<uint32_t>(NT), 1, 1};
+        mOpenCLBackend->recordKernel3d(unit.kernel, mGWS, mLWS);
+        unit.globalWorkSize = {mGWS[0], mGWS[1], mGWS[2]};
+        unit.localWorkSize  = {mLWS[0], mLWS[1], mLWS[2]};
+        return NO_ERROR;
+    }
+
     if (!use_nchw_kernel && s_legacy == 0) {
         /* Tile and work-group size from a sweep of every SIAM v0.3 shape on
          * an RTX 5090 (tools/mnn_probe clbench): 4x2 tiles reach ~43 TFLOP/s

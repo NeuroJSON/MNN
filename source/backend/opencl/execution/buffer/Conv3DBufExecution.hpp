@@ -73,6 +73,12 @@ private:
     //   mKernelNCHW   : NCHW reader for inputs taken directly from a
     //                   MEMORY_VIRTUAL Region's NCHW source.
     // Picked per-encode based on input layout + shape.
+    // conv_3d_buf_tc (conv_3d_tc_buf.cl): NVIDIA sm_70+ tensor cores via inline
+    // PTX WMMA, fp16 inputs / fp32 accumulation, with its own fp16 weight copy
+    // packed W16[Cout/BN][Cin/32][Kvol][32][BN]. Used when mTcBN > 0.
+    std::shared_ptr<KernelWrap> mKernelTC = nullptr;
+    std::shared_ptr<cl::Buffer> mKernelBuffer16;
+    int mTcBN = 0;
     std::shared_ptr<KernelWrap> mKernelNC4    = nullptr;
     std::shared_ptr<KernelWrap> mKernelNC4T22 = nullptr;
     std::shared_ptr<KernelWrap> mKernelNCHW   = nullptr;

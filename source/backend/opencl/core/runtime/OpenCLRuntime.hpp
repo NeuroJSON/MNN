@@ -114,6 +114,10 @@ public:
     GpuType getGpuType() {
         return mGpuType;
     }
+    // NVIDIA compute capability as major*10+minor (70 = sm_70), 0 if not NVIDIA
+    int getNvComputeCapability() const {
+        return mNvComputeCapability;
+    }
     MaliAr getMaliAr() {
         return mMaliAr;
     }
@@ -219,6 +223,7 @@ private:
     bool mSupportedIntelSubgroup = false;
     bool mIsSupportAHD = false;
     GpuType mGpuType;
+    int mNvComputeCapability = 0;
     MaliAr mMaliAr;
     GpuLevel mGpuLevel = UNDEFINED;
     float mCLVersion = 1.0f;
