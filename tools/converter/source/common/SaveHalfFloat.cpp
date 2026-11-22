@@ -45,6 +45,29 @@ void CastParamsToHalf(std::unique_ptr<MNN::OpT>& op) {
             param->quanParameter->buffer.assign(halfWeight, halfWeight + sizeof(half_float::half) * weightSize);
             break;
         }
+        case MNN::OpType_Convolution3D:
+        case MNN::OpType_ConvTranspose3D:
+        {
+            // fp16 weights in quanParameter (type 3), as for 2D; read back by
+            // core/Conv3DWeight.hpp in every Conv3D / ConvTranspose3D executor
+            auto param = op->main.AsConvolution3D();
+            if (param == nullptr || param->quanParameter != nullptr || param->weight.empty()) {
+                break;
+            }
+            const size_t weightSize = param->weight.size();
+            std::vector<half_float::half> fp16Weight(weightSize);
+            std::transform(param->weight.begin(), param->weight.end(), fp16Weight.begin(), [](float w) {
+                w = fmaxf(w, -65504.0f);
+                w = fminf(w, 65504.0f);
+                return half_float::half(w);
+            });
+            param->weight.clear();
+            param->quanParameter.reset(new MNN::IDSTQuanT);
+            param->quanParameter->type = 3;
+            int8_t* halfWeight = reinterpret_cast<int8_t*>(fp16Weight.data());
+            param->quanParameter->buffer.assign(halfWeight, halfWeight + sizeof(half_float::half) * weightSize);
+            break;
+        }
         case MNN::OpType_Const: {
             auto blob = op->main.AsBlob();
             if (blob->dataType == MNN::DataType_DT_FLOAT) {

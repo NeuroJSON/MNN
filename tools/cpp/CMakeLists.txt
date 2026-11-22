@@ -25,6 +25,9 @@ list(APPEND MNN_CPP_TOOLS OpenCLProgramBuildTest.out)
 add_executable(SequenceModuleTest.out ${CMAKE_CURRENT_LIST_DIR}/SequenceModuleTest.cpp)
 list(APPEND MNN_CPP_TOOLS SequenceModuleTest.out)
 
+# header-only: re-store Conv3D / ConvTranspose3D weights of a .mnn as fp16
+add_executable(conv3dToFp16 ${CMAKE_CURRENT_LIST_DIR}/conv3dToFp16.cpp)
+list(APPEND MNN_CPP_TOOLS conv3dToFp16)
 add_executable(mergeInplaceForCPU ${CMAKE_CURRENT_LIST_DIR}/mergeInplaceForCPU.cpp)
 list(APPEND MNN_CPP_TOOLS mergeInplaceForCPU)
 

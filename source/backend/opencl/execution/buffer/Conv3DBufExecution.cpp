@@ -13,6 +13,7 @@
 
 #include "backend/opencl/execution/buffer/Conv3DBufExecution.hpp"
 #include "core/Macro.h"
+#include "core/Conv3DWeight.hpp"
 #include "core/TensorUtils.hpp"
 
 #include <algorithm>
@@ -160,7 +161,12 @@ Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
     const int Kh        = mKernelH;
     const int Kw        = mKernelW;
 
-    const float* w_host = conv3d->weight()->data();
+    std::vector<float> w_storage;   /* fp16-stored weights, expanded */
+    const float* w_host = conv3dWeight(conv3d, w_storage);
+    if (w_host == nullptr) {
+        mValid = false;
+        return;
+    }
     const float* b_host = conv3d->bias() ? conv3d->bias()->data() : nullptr;
 
     /* ----- Pack weights from [Cout, Cin, Kd, Kh, Kw] -> ---------------
@@ -304,14 +310,22 @@ Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
                                          mOpenCLBackend->getPrecision());
         if (mKernelTC != nullptr) {
             const int Kvol = Kd * Kh * Kw, csteps = Cin / BK;
+            size_t n_half = 0;
+            const uint8_t* w_half = conv3dWeightHalf(conv3d, &n_half);
             std::vector<uint16_t> w16(static_cast<size_t>(Cout) * Cin * Kvol);
             conv3d_parallel_for(Cout, [&](int oc) {
                 for (int ic = 0; ic < Cin; ++ic) {
                     for (int k = 0; k < Kvol; ++k) {
                         const size_t step = static_cast<size_t>(oc / BN) * csteps * Kvol +
                                             static_cast<size_t>(ic / BK) * Kvol + k;
-                        w16[(step * BK + ic % BK) * BN + oc % BN] =
-                            float_to_half_rne(w_host[(static_cast<size_t>(oc) * Cin + ic) * Kvol + k]);
+                        const size_t src = (static_cast<size_t>(oc) * Cin + ic) * Kvol + k;
+                        uint16_t h;
+                        if (w_half != nullptr) {   /* stored fp16: the same bits rounding would give */
+                            ::memcpy(&h, w_half + 2 * src, 2);
+                        } else {
+                            h = float_to_half_rne(w_host[src]);
+                        }
+                        w16[(step * BK + ic % BK) * BN + oc % BN] = h;
                     }
                 }
             });

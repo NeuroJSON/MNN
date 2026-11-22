@@ -126,6 +126,9 @@ table Convolution3D {
     weight:[float];
     bias:[float];
     external:[int64]; // [offset, weight_bytes_size, bias_bytes_size]
+    // Compressed weights, used when `weight` is empty: type 3 = fp16
+    // (buffer holds the IEEE half bit patterns, [Cout][Cin][Kd][Kh][Kw]).
+    quanParameter:IDSTQuan;
 }
 
 table InnerProduct {

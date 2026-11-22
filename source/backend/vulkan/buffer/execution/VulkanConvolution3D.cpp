@@ -22,6 +22,7 @@
 
 #include "VulkanBasicExecution.hpp"
 #include "core/Macro.h"
+#include "core/Conv3DWeight.hpp"
 #include "core/TensorUtils.hpp"
 
 #include <algorithm>
@@ -275,7 +276,10 @@ public:
             return nullptr;
         }
         auto conv = op->main_as_Convolution3D();
-        if (nullptr == conv || nullptr == conv->common() || nullptr == conv->weight() || inputs.size() != 1) {
+        std::vector<float> wStorage;   /* fp16-stored weights, expanded */
+        size_t wCount = 0;
+        const float* wData = conv3dWeight(conv, wStorage, &wCount);
+        if (nullptr == conv || nullptr == conv->common() || nullptr == wData || inputs.size() != 1) {
             return nullptr;
         }
         auto common = conv->common();
@@ -300,7 +304,7 @@ public:
         const int ci = inputs[0]->length(1);
         const int co = outputs[0]->length(1);
         const size_t kvol = (size_t)common->kernels()->Get(0) * common->kernels()->Get(1) * common->kernels()->Get(2);
-        if (conv->weight()->size() != (size_t)ci * co * kvol) {
+        if (wCount != (size_t)ci * co * kvol) {
             return nullptr;
         }
         if (conv->bias() != nullptr && (int)conv->bias()->size() < co) {
@@ -310,7 +314,7 @@ public:
 #ifdef ENABLE_VULKAN_TIME_PROFILE
         exe->setLabel(inputs[0], outputs[0]);
 #endif
-        if (!exe->uploadWeights(conv->weight()->data(), conv->bias() ? conv->bias()->data() : nullptr)) {
+        if (!exe->uploadWeights(wData, conv->bias() ? conv->bias()->data() : nullptr)) {
             delete exe;
             return nullptr;
         }

@@ -8,6 +8,7 @@
 #include "backend/cpu/CPUConvolution3D.hpp"
 
 #include <algorithm>
+#include "core/Conv3DWeight.hpp"
 #include <cstdint>
 #include <vector>
 
@@ -52,10 +53,13 @@ CPUConvolution3D::CPUConvolution3D(Backend* backend, const MNN::Op* op)
     mRelu  = common->relu();
     mRelu6 = common->relu6();
 
-    if (conv3d->weight() != nullptr) {
-        const float* w = conv3d->weight()->data();
-        size_t n = static_cast<size_t>(conv3d->weight()->size());
-        mWeight.assign(w, w + n);
+    {
+        std::vector<float> w_storage;   /* fp16-stored weights, expanded */
+        size_t n = 0;
+        const float* w = conv3dWeight(conv3d, w_storage, &n);
+        if (w != nullptr) {
+            mWeight.assign(w, w + n);
+        }
     }
     if (conv3d->bias() != nullptr && conv3d->bias()->size() > 0) {
         const float* b = conv3d->bias()->data();

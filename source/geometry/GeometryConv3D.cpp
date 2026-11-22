@@ -6,6 +6,7 @@
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
 #include "ConvertUtils.hpp"
+#include "core/Conv3DWeight.hpp"
 #include "GeometryConvUtils.hpp"
 #include "geometry/GeometryComputer.hpp"
 #include "core/OpCommonUtils.hpp"
@@ -22,7 +23,9 @@ public:
         MNN_ASSERT(TensorUtils::getDescribe(input)->dimensionFormat != MNN_DATA_FORMAT_NHWC);
         MNN_ASSERT(TensorUtils::getDescribe(output)->dimensionFormat != MNN_DATA_FORMAT_NHWC);
         auto biasData = op->main_as_Convolution3D()->bias();
-        auto weightData = op->main_as_Convolution3D()->weight();
+        std::vector<float> weightStorage;   /* fp16-stored weights, expanded */
+        size_t weightCount = 0;
+        const float* weightData = conv3dWeight(op->main_as_Convolution3D(), weightStorage, &weightCount);
         auto common     = op->main_as_Convolution3D()->common();
         auto kernels = common->kernels();
         auto strides = common->strides();
@@ -36,8 +39,8 @@ public:
         const int inputDepth = input->length(2), inputHeight = input->length(3), inputWidth = input->length(4);
         const int inputChannel = input->length(1), batch = input->length(0), outputChannel = output->length(1);
 
-        auto weightTensor = context.allocConst(op, {static_cast<int>(weightData->size())}, halide_type_of<float>());
-        ::memcpy(weightTensor.get()->host<float>(), weightData->data(), weightData->size()*sizeof(float));
+        auto weightTensor = context.allocConst(op, {static_cast<int>(weightCount)}, halide_type_of<float>());
+        ::memcpy(weightTensor.get()->host<float>(), weightData, weightCount * sizeof(float));
         auto weight = weightTensor.get();
         auto biasTensor = context.allocConst(op, {outputChannel}, halide_type_of<float>());
         ::memcpy(biasTensor.get()->host<float>(), biasData->data(), biasData->size()*sizeof(float));
@@ -142,7 +145,9 @@ public:
         MNN_ASSERT(TensorUtils::getDescribe(input)->dimensionFormat != MNN_DATA_FORMAT_NHWC);
         MNN_ASSERT(TensorUtils::getDescribe(output)->dimensionFormat != MNN_DATA_FORMAT_NHWC);
         auto biasData = op->main_as_Convolution3D()->bias();
-        auto weightData = op->main_as_Convolution3D()->weight();
+        std::vector<float> weightStorage;   /* fp16-stored weights, expanded */
+        size_t weightCount = 0;
+        const float* weightData = conv3dWeight(op->main_as_Convolution3D(), weightStorage, &weightCount);
         auto common = op->main_as_Convolution3D()->common();
         auto kernels = common->kernels();
         auto strides = common->strides();
@@ -156,8 +161,8 @@ public:
         const int inputDepth = input->length(2), inputHeight = input->length(3), inputWidth = input->length(4);
         const int inputChannel = input->length(1), batch = input->length(0), outputChannel = output->length(1);
 
-        auto weightTensor = context.allocConst(op, {static_cast<int>(weightData->size())}, halide_type_of<float>());
-        ::memcpy(weightTensor.get()->host<float>(), weightData->data(), weightData->size() * sizeof(float));
+        auto weightTensor = context.allocConst(op, {static_cast<int>(weightCount)}, halide_type_of<float>());
+        ::memcpy(weightTensor.get()->host<float>(), weightData, weightCount * sizeof(float));
         auto weight = weightTensor.get();
         auto biasTensor = context.allocConst(op, {outputChannel}, halide_type_of<float>());
         ::memcpy(biasTensor.get()->host<float>(), biasData->data(), biasData->size() * sizeof(float));

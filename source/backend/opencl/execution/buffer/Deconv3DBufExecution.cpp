@@ -9,6 +9,7 @@
 
 #include "backend/opencl/execution/buffer/Deconv3DBufExecution.hpp"
 #include "core/Macro.h"
+#include "core/Conv3DWeight.hpp"
 #include "core/TensorUtils.hpp"
 
 #include <algorithm>
@@ -89,7 +90,12 @@ Deconv3DBufExecution::Deconv3DBufExecution(const std::vector<Tensor*>& inputs,
     const int Kh        = mKernelH;
     const int Kw        = mKernelW;
 
-    const float* w_host = conv3d->weight()->data();
+    std::vector<float> w_storage;   /* fp16-stored weights, expanded */
+    const float* w_host = conv3dWeight(conv3d, w_storage);
+    if (w_host == nullptr) {
+        mValid = false;
+        return;
+    }
     const float* b_host = conv3d->bias() ? conv3d->bias()->data() : nullptr;
 
     /* Pack weights from ONNX (Cin, Cout, Kd, Kh, Kw) into the same

@@ -1490,6 +1490,7 @@ struct Convolution3DT : public flatbuffers::NativeTable {
   std::vector<float> weight;
   std::vector<float> bias;
   std::vector<int64_t> external;
+  std::unique_ptr<IDSTQuanT> quanParameter;
   Convolution3DT() {
   }
 };
@@ -1511,6 +1512,9 @@ struct Convolution3D FLATBUFFERS_FINAL_CLASS : private flatbuffers::Table {
   const flatbuffers::Vector<int64_t> *external() const {
     return GetPointer<const flatbuffers::Vector<int64_t> *>(10);
   }
+  const IDSTQuan *quanParameter() const {
+    return GetPointer<const IDSTQuan *>(12);
+  }
   bool Verify(flatbuffers::Verifier &verifier) const {
     return VerifyTableStart(verifier) &&
            VerifyOffset(verifier, 4) &&
@@ -1521,6 +1525,8 @@ struct Convolution3D FLATBUFFERS_FINAL_CLASS : private flatbuffers::Table {
            verifier.VerifyVector(bias()) &&
            VerifyOffset(verifier, 10) &&
            verifier.VerifyVector(external()) &&
+           VerifyOffset(verifier, 12) &&
+           verifier.VerifyTable(quanParameter()) &&
            verifier.EndTable();
   }
   Convolution3DT *UnPack(const flatbuffers::resolver_function_t *_resolver = nullptr) const;
@@ -1543,6 +1549,9 @@ struct Convolution3DBuilder {
   void add_external(flatbuffers::Offset<flatbuffers::Vector<int64_t>> external) {
     fbb_.AddOffset(10, external);
   }
+  void add_quanParameter(flatbuffers::Offset<IDSTQuan> quanParameter) {
+    fbb_.AddOffset(12, quanParameter);
+  }
   explicit Convolution3DBuilder(flatbuffers::FlatBufferBuilder &_fbb)
         : fbb_(_fbb) {
     start_ = fbb_.StartTable();
@@ -1560,8 +1569,10 @@ inline flatbuffers::Offset<Convolution3D> CreateConvolution3D(
     flatbuffers::Offset<Convolution3DCommon> common = 0,
     flatbuffers::Offset<flatbuffers::Vector<float>> weight = 0,
     flatbuffers::Offset<flatbuffers::Vector<float>> bias = 0,
-    flatbuffers::Offset<flatbuffers::Vector<int64_t>> external = 0) {
+    flatbuffers::Offset<flatbuffers::Vector<int64_t>> external = 0,
+    flatbuffers::Offset<IDSTQuan> quanParameter = 0) {
   Convolution3DBuilder builder_(_fbb);
+  builder_.add_quanParameter(quanParameter);
   builder_.add_external(external);
   builder_.add_bias(bias);
   builder_.add_weight(weight);
@@ -4667,6 +4678,7 @@ inline void Convolution3D::UnPackTo(Convolution3DT *_o, const flatbuffers::resol
   { auto _e = weight(); if (_e) { _o->weight.resize(_e->size()); for (flatbuffers::uoffset_t _i = 0; _i < _e->size(); _i++) { _o->weight[_i] = _e->Get(_i); } } };
   { auto _e = bias(); if (_e) { _o->bias.resize(_e->size()); for (flatbuffers::uoffset_t _i = 0; _i < _e->size(); _i++) { _o->bias[_i] = _e->Get(_i); } } };
   { auto _e = external(); if (_e) { _o->external.resize(_e->size()); for (flatbuffers::uoffset_t _i = 0; _i < _e->size(); _i++) { _o->external[_i] = _e->Get(_i); } } };
+  { auto _e = quanParameter(); if (_e) _o->quanParameter = std::unique_ptr<IDSTQuanT>(_e->UnPack(_resolver)); };
 }
 
 inline flatbuffers::Offset<Convolution3D> Convolution3D::Pack(flatbuffers::FlatBufferBuilder &_fbb, const Convolution3DT* _o, const flatbuffers::rehasher_function_t *_rehasher) {
@@ -4681,12 +4693,14 @@ inline flatbuffers::Offset<Convolution3D> CreateConvolution3D(flatbuffers::FlatB
   auto _weight = _o->weight.size() ? _fbb.CreateVector(_o->weight) : 0;
   auto _bias = _o->bias.size() ? _fbb.CreateVector(_o->bias) : 0;
   auto _external = _o->external.size() ? _fbb.CreateVector(_o->external) : 0;
+  auto _quanParameter = _o->quanParameter ? CreateIDSTQuan(_fbb, _o->quanParameter.get(), _rehasher) : 0;
   return MNN::CreateConvolution3D(
       _fbb,
       _common,
       _weight,
       _bias,
-      _external);
+      _external,
+      _quanParameter);
 }
 
 inline InnerProductT *InnerProduct::UnPack(const flatbuffers::resolver_function_t *_resolver) const {
@@ -6165,19 +6179,22 @@ inline const flatbuffers::TypeTable *Convolution3DTypeTable() {
     { flatbuffers::ET_SEQUENCE, 0, 0 },
     { flatbuffers::ET_FLOAT, 1, -1 },
     { flatbuffers::ET_FLOAT, 1, -1 },
-    { flatbuffers::ET_LONG, 1, -1 }
+    { flatbuffers::ET_LONG, 1, -1 },
+    { flatbuffers::ET_SEQUENCE, 0, 1 }
   };
   static const flatbuffers::TypeFunction type_refs[] = {
-    Convolution3DCommonTypeTable
+    Convolution3DCommonTypeTable,
+    IDSTQuanTypeTable
   };
   static const char * const names[] = {
     "common",
     "weight",
     "bias",
-    "external"
+    "external",
+    "quanParameter"
   };
   static const flatbuffers::TypeTable tt = {
-    flatbuffers::ST_TABLE, 4, type_codes, type_refs, nullptr, names
+    flatbuffers::ST_TABLE, 5, type_codes, type_refs, nullptr, names
   };
   return &tt;
 }
