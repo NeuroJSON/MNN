@@ -15,6 +15,9 @@
 #include "core/Backend.hpp"
 #include "RasterBufExecution.hpp"
 #include "ConvBufLowMemoryExecution.hpp"
+#include <algorithm>
+#include <thread>
+#include <vector>
 
 namespace MNN {
 namespace OpenCL {
@@ -162,6 +165,45 @@ void ConvBufExecution::_generateFilterConvertRegion(Tensor* virtualFilter, Tenso
     }
 }
 
+// dst [ci][ldo] = src [co][ci] as T, the rest of dst (bytes in all) zero
+template <typename T>
+static void transposeWeight1x1(void* dst, size_t bytes, const float* src, int co, int ci, int ldo) {
+    std::vector<T> tmp(bytes / sizeof(T), T(0));
+    const int TILE = 64;
+    int nt = (int)std::min<unsigned>(16, std::max(1u, std::thread::hardware_concurrency()));
+    int rows = (ci + TILE - 1) / TILE;
+    if ((size_t)co * ci < (1u << 18)) {
+        nt = 1;
+    }
+    nt = std::max(1, std::min(nt, rows));
+    auto work = [&](int t) {
+        for (int ib = t; ib < rows; ib += nt) {
+            int i0 = ib * TILE, i1 = std::min(ci, i0 + TILE);
+            for (int o0 = 0; o0 < co; o0 += TILE) {
+                int o1 = std::min(co, o0 + TILE);
+                for (int i = i0; i < i1; i++) {
+                    T* d = tmp.data() + (size_t)i * ldo;
+                    for (int o = o0; o < o1; o++) {
+                        d[o] = (T)src[(size_t)o * ci + i];
+                    }
+                }
+            }
+        }
+    };
+    if (nt == 1) {
+        work(0);
+    } else {
+        std::vector<std::thread> th;
+        for (int t = 0; t < nt; t++) {
+            th.emplace_back(work, t);
+        }
+        for (auto& x : th) {
+            x.join();
+        }
+    }
+    ::memcpy(dst, tmp.data(), bytes);
+}
+
 ConvBufExecution::ConvBufExecution(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs, const MNN::Op *op, Backend *backend, bool isExtra)
     : ConvBufCommonExecution(op, backend, isExtra), CommonExecution(backend, op) {
     if (!mConvComValid) {
@@ -251,20 +293,16 @@ ConvBufExecution::ConvBufExecution(const std::vector<Tensor *> &inputs, const st
             auto ptrCL = mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
                                                                                              filterBuffer, true, CL_MAP_WRITE, 0, buffer_size, nullptr, nullptr, &error);
             if(nullptr != ptrCL && error == CL_SUCCESS){
-                memset((void *)ptrCL, 0, buffer_size);
+                // [Co, Ci] -> [Ci, Co] ( [K, N] ). Transposed (in tiles, on
+                // several threads) into host memory, then copied in one go:
+                // element by element into the mapped buffer, with its stride
+                // of N, this took ~14 ns a weight (17 s for a 1.2 B model).
                 if (mOpenCLBackend->getPrecision() != BackendConfig::Precision_High) {
-                    // [Ci, Co] ( [K, N] )
-                    for (int o = 0; o < mResource->mOutputChannel; o++) {
-                        for (int i = 0; i < mResource->mInputChannel; i++) {
-                            ((half_float::half *)ptrCL)[i * ROUND_UP(mResource->mOutputChannel, mResource->mAlignN) + o] = (half_float::half)(mFilterDataPtr[o * mResource->mInputChannel + i]);
-                        }
-                    }
+                    transposeWeight1x1<half_float::half>(ptrCL, buffer_size, mFilterDataPtr, mResource->mOutputChannel,
+                                                         mResource->mInputChannel, ROUND_UP(mResource->mOutputChannel, mResource->mAlignN));
                 } else {
-                    for (int o = 0; o < mResource->mOutputChannel; o++) {
-                        for (int i = 0; i < mResource->mInputChannel; i++) {
-                            ((float *)ptrCL)[i * ROUND_UP(mResource->mOutputChannel, mResource->mAlignN) + o] = (mFilterDataPtr[o * mResource->mInputChannel + i]);
-                        }
-                    }
+                    transposeWeight1x1<float>(ptrCL, buffer_size, mFilterDataPtr, mResource->mOutputChannel,
+                                              mResource->mInputChannel, ROUND_UP(mResource->mOutputChannel, mResource->mAlignN));
                 }
             }else{
                 MNN_ERROR("Map error filterPtrCL == nullptr \n");
