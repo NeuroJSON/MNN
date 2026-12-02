@@ -20,6 +20,12 @@ if(NOT MNN_BUILD_TRAIN)
   list(REMOVE_ITEM Files ${GradTestFiles} ${NNTestFiles})
 endif()
 
+# test/opencl holds standalone OpenCL programs (their own main), not test cases
+file(GLOB_RECURSE OpenCLStandaloneFiles ${CMAKE_CURRENT_LIST_DIR}/opencl/*.cpp)
+if(OpenCLStandaloneFiles)
+  list(REMOVE_ITEM Files ${OpenCLStandaloneFiles})
+endif()
+
 add_executable(run_test.out ${Files})
 target_link_libraries(run_test.out ${MNN_DEPS})
 if (MSVC)
