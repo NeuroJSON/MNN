@@ -70,6 +70,9 @@ extern const char* grid_sample_buf;
 #ifndef MNN_OPENCL_BUFFER_CLOSED
 extern const char* matmul_params_buf;
 #endif
+#ifndef MNN_OPENCL_BUFFER_CLOSED
+extern const char* attention_tc_buf;
+#endif
 extern const char* cast;
 extern const char* softmax;
 #ifndef MNN_OPENCL_BUFFER_CLOSED
@@ -255,6 +258,9 @@ const std::map<std::string, const char*> OpenCLProgramMap =
 #ifndef MNN_OPENCL_BUFFER_CLOSED
   { "matmul_params_buf", matmul_params_buf },
 #endif
+#ifndef MNN_OPENCL_BUFFER_CLOSED
+  { "attention_tc_buf", attention_tc_buf },
+#endif
   { "cast", cast },
   { "softmax", softmax },
 #ifndef MNN_OPENCL_BUFFER_CLOSED
@@ -402,6 +408,7 @@ const std::map<std::string, std::string> OpenCLProgramMd5Map =
   { "select_buf", "1516b3f3c52ba8e8a0a5cd7f03ea86f2" },
   { "grid_sample_buf", "8b4bd3d6f9154b6dc6fafac3fce1c11e" },
   { "matmul_params_buf", "34fba2156345dcdb8fb07a4081a92fd1" },
+  { "attention_tc_buf", "9edbd6b8b07463eed3c39040daf6af39" },
   { "cast", "129055345fd1d576eb398635c81701ab" },
   { "softmax", "aaa633bb6dd2c40f4379d09d754b5adc" },
   { "groupnorm_buf", "7f4b041b77ba98165ab624d94444f327" },

@@ -9,6 +9,7 @@
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
 #include "backend/opencl/execution/buffer/AttentionBufExecution.hpp"
+#include "backend/opencl/execution/buffer/FlashAttentionBufExecution.hpp"
 #include <fstream>
 namespace MNN {
 namespace OpenCL {
@@ -1827,6 +1828,9 @@ public:
         }
         for (int i = 0; i < outputs.size(); ++i) {
             TensorUtils::setTensorSupportPack(outputs[i], false);
+        }
+        if (OpCommonUtils::isGeneralAttention(op, inputs)) {
+            OPENCL_CREATOR_CHECK(new FlashAttentionBufExecution(op, backend));
         }
         auto param = op->main_as_AttentionParam();
         OPENCL_CREATOR_CHECK(new AttentionBufExecution(op, backend, param->kv_cache()));
