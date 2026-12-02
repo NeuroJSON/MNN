@@ -1091,10 +1091,91 @@ CPUAttention::CPUAttention(Backend* backend, bool kv_cache) : Execution(backend)
     mKVCacheManager.reset(new CPUKVCacheManager(backend, kvconfig));
 }
 
+/* The general Attention (OpCommonUtils::isGeneralAttention) reaches the CPU only when
+ * another backend's session hands it over (GeometryAttention keeps it whole for OpenCL,
+ * whose Attention runs on buffers only): a direct fp32 version, a row of scores a task. */
+class CPUGeneralAttention : public Execution {
+public:
+    CPUGeneralAttention(Backend* backend) : Execution(backend) {
+    }
+    virtual ErrorCode onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        auto core = static_cast<CPUBackend*>(backend())->functions();
+        for (auto t : inputs) {
+            if (TensorUtils::getDescribe(t)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4) {
+                return NOT_SUPPORT;
+            }
+        }
+        return core->bytes == 4 ? NO_ERROR : NOT_SUPPORT;
+    }
+    virtual ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        auto Q = inputs[0]->host<float>(), K = inputs[1]->host<float>(), V = inputs[2]->host<float>();
+        auto O = outputs[0]->host<float>();
+        const int B = inputs[0]->length(0), Lq = inputs[0]->length(1), H = inputs[0]->length(2);
+        const int D = inputs[0]->length(3);
+        const int Lk = inputs[1]->length(1);
+        const float* M = inputs.size() > 3 ? inputs[3]->host<float>() : nullptr;
+        int ms[3] = {0, 0, 0};   /* mask strides: batch, head, query (0: broadcast) */
+        if (M) {
+            const int md = inputs[3]->dimensions();
+            int stride = Lk;
+            for (int i = 0; i < 3 && md - 2 - i >= 0; ++i) {
+                const int n = inputs[3]->length(md - 2 - i);
+                ms[2 - i] = n == 1 ? 0 : stride;
+                stride *= n;
+            }
+        }
+        const float scale = 1.0f / sqrtf((float)D);
+        const int rows = B * H * Lq, threads = static_cast<CPUBackend*>(backend())->threadNumber();
+        std::vector<float> scores((size_t)threads * Lk);
+        MNN_CONCURRENCY_BEGIN(tId, threads) {
+            float* sc = scores.data() + (size_t)tId * Lk;
+            for (int r = (int)tId; r < rows; r += threads) {
+                const int q = r % Lq, h = (r / Lq) % H, b = r / (Lq * H);
+                const float* qr = Q + (((size_t)b * Lq + q) * H + h) * D;
+                float mx = -1e30f;
+                for (int j = 0; j < Lk; ++j) {
+                    const float* kr = K + (((size_t)b * Lk + j) * H + h) * D;
+                    float d = 0.0f;
+                    for (int c = 0; c < D; ++c) {
+                        d += qr[c] * kr[c];
+                    }
+                    d *= scale;
+                    if (M) {
+                        d += M[(size_t)b * ms[0] + (size_t)h * ms[1] + (size_t)q * ms[2] + j];
+                    }
+                    sc[j] = d;
+                    mx = std::max(mx, d);
+                }
+                float l = 0.0f;
+                for (int j = 0; j < Lk; ++j) {
+                    sc[j] = expf(sc[j] - mx);
+                    l += sc[j];
+                }
+                float* orow = O + (((size_t)b * Lq + q) * H + h) * D;
+                for (int c = 0; c < D; ++c) {
+                    orow[c] = 0.0f;
+                }
+                for (int j = 0; j < Lk; ++j) {
+                    const float* vr = V + (((size_t)b * Lk + j) * H + h) * D;
+                    const float p = sc[j] / l;
+                    for (int c = 0; c < D; ++c) {
+                        orow[c] += p * vr[c];
+                    }
+                }
+            }
+        }
+        MNN_CONCURRENCY_END();
+        return NO_ERROR;
+    }
+};
+
 class CPUAttentionCreator : public CPUBackend::Creator {
 public:
     virtual Execution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                 const MNN::Op* op, Backend* backend) const override {
+        if (OpCommonUtils::isGeneralAttention(op, inputs)) {
+            return new CPUGeneralAttention(backend);
+        }
         auto param = op->main_as_AttentionParam();
         return new CPUAttention(backend, param->kv_cache());
     }

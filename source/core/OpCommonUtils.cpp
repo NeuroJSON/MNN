@@ -894,4 +894,40 @@ DataType OpCommonUtils::convertDataType(halide_type_t type) {
     }
     return DataType_DT_INVALID;
 }
+bool OpCommonUtils::isGeneralAttention(const Op* op, const std::vector<Tensor*>& inputs) {
+    if (op->type() != OpType_Attention || inputs.size() < 3 || inputs.size() > 4) {
+        return false;
+    }
+    auto param = op->main_as_AttentionParam();
+    if (nullptr == param || param->kv_cache()) {
+        return false;
+    }
+    auto q = inputs[0], k = inputs[1], v = inputs[2];
+    if (q->dimensions() != 4 || k->dimensions() != 4 || v->dimensions() != 4) {
+        return false;
+    }
+    const int B = q->length(0), Lq = q->length(1), H = q->length(2), D = q->length(3), Lk = k->length(1);
+    for (auto t : {k, v}) {
+        if (t->length(0) != B || t->length(1) != Lk || t->length(2) != H || t->length(3) != D) {
+            return false;
+        }
+    }
+    bool keyMask = false;
+    if (inputs.size() == 4) {
+        auto m = inputs[3];
+        const int md = m->dimensions();
+        if (m->getType() != halide_type_of<float>() || md < 1 || md > 4 || m->length(md - 1) != Lk) {
+            return false;
+        }
+        const int full[4] = {B, H, Lq, Lk};
+        for (int i = 0; i < md - 1; ++i) {
+            const int n = m->length(i), want = full[4 - md + i];
+            if (n != 1 && n != want) {
+                return false;
+            }
+        }
+        keyMask = md < 2 || m->length(md - 2) == 1;
+    }
+    return Lq != Lk || (keyMask && Lq > 1);
+}
 } // namespace MNN
