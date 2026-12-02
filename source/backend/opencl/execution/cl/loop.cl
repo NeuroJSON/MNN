@@ -340,8 +340,11 @@ __kernel void batch_gather(__private int global_dim0, __private int global_dim1,
         int2 offset = index * steps;
         int outputIndex = offset.x + stride_dst.w + x * stride_dst.x + y * stride_dst.y + pos.y * stride_dst.z;
         if(outputIndex < outputSize && offset.x >= 0){
-            if(offset.y >= 0 && offset.y < inputSize){
-                INPUT_TYPE in = input[offset.y + stride_src.w + x * stride_src.x + y * stride_src.y + pos.y * stride_src.z];
+            // the whole source index in range, not only the row's start: an index near the end
+            // plus the strides read past the input (GPU tuning runs this on unset indices)
+            int inputIndex = offset.y + stride_src.w + x * stride_src.x + y * stride_src.y + pos.y * stride_src.z;
+            if(offset.y >= 0 && offset.y < inputSize && inputIndex >= 0 && inputIndex < inputSize){
+                INPUT_TYPE in = input[inputIndex];
                 output[outputIndex] = (OUTPUT_TYPE)(UNARY_OPERATOR);
             }else{
                 output[outputIndex] = (OUTPUT_TYPE)(0);

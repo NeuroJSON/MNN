@@ -440,7 +440,7 @@ const std::map<std::string, std::string> OpenCLProgramMd5Map =
   { "conv_2d_c1_subgroup_buf", "04a28a410c79fa6917827d16e189f322" },
   { "pooling", "900d1388836badea36a7e06ad7763b0d" },
   { "pooling_subgroup_buf", "9c935c0caabe2ee20822fcfd7722472e" },
-  { "loop", "4849a55cd99f0ebab72a10527455341f" },
+  { "loop", "cd380a550f848e50fbd6ec228d5656ff" },
   { "attention_buf", "7d05b22865927ca19dae5762ba6f1df9" },
   { "winogradTransformSource2_3_1", "5cae94a94c822b4b6f82e238ab518f4a" },
   { "conv_2d_c16_subgroup_buf", "81f9027f323b6890d08d49dab10a15e4" },
