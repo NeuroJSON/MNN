@@ -54,7 +54,7 @@ EXPRP GetFmhaV2BlockCommonNode(EXPRP expr, bool hasReshape = true) {
 }
 
 int GetFmhaV2NumHeads(EXPRP expr) {
-    if (!helpers::IsReshape(expr)) {
+    if (!helpers::IsReshape(expr) || expr->inputs().size() < 2) {
         return 0;
     }
     auto z = expr;
@@ -63,8 +63,10 @@ int GetFmhaV2NumHeads(EXPRP expr) {
         return 0;
     }
     z = x;
-    int head_num_idx = z->inputs().size() - 2;
-    MNN_ASSERT(head_num_idx >= 2);
+    int head_num_idx = static_cast<int>(z->inputs().size()) - 2;
+    if (head_num_idx < 2) {
+        return 0;
+    }
     x = z->inputs().at(head_num_idx)->expr().first;
     if (!helpers::IsConstant(x)) {
         return 0;
@@ -113,9 +115,12 @@ FuseFmhaV2::FuseFmhaV2() {
             z = z->inputs().at(1)->expr().first;
         }
 
-        // whether Einsum/MatMul
+        // whether Einsum/MatMul (an input or a constant here: not the pattern)
+        if (z->inputs().empty()) {
+            return false;
+        }
         x = z->inputs().at(0)->expr().first;
-        if (!x->get()) {
+        if (!x->get() || x->inputs().empty()) {
             return false;
         }
         x = x->inputs().at(0)->expr().first;
