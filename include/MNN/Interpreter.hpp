@@ -264,7 +264,12 @@ public:
         CPU_SME2_NEON_DIVISION_RATIO = 17,
 
         // Set SME cores, default is 2, if supports sme
-        CPU_SME_CORES = 18
+        CPU_SME_CORES = 18,
+
+        // OpenCL on NVIDIA: 1 runs 1x1 convolutions and the general Attention (cross
+        // attention, key masks) on the tensor cores, fp16 operands and fp32 sums, when
+        // the precision is Normal or Low. Default 0: fp32 (NVIDIA's OpenCL has no fp16).
+        GPU_TENSOR_CORES = 19
     };
 
     enum ExternalPathType {

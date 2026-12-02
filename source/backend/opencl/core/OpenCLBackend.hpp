@@ -131,6 +131,10 @@ public:
     BackendConfig::PrecisionMode getRequestedPrecision() const {
         return mRequestedPrecision;
     }
+    /* whether a kernel with fp16 tensor-core math may run: the session opted in
+     * (Interpreter::GPU_TENSOR_CORES) and allows reduced precision; the environment
+     * variable env, when set, overrides that (0 off, 1 on: for tests) */
+    bool useTensorCores(const char* env) const;
 
     BackendConfig::MemoryMode getMemory() const {
         return mMemory;

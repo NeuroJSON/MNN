@@ -84,6 +84,9 @@ struct RuntimeHint {
     int divisionRatio = 41;
 
     int smeCores = 2; // Number of SME cores of the backend, default is 2, if supports sme
+
+    // OpenCL on NVIDIA: the tensor-core 1x1 convolution and attention (Interpreter::GPU_TENSOR_CORES)
+    int gpuTensorCores = 0;
 };
 /** abstract backend */
 class Backend : public NonCopyable {

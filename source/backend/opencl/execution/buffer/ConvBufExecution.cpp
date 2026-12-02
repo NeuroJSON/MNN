@@ -266,20 +266,16 @@ ConvBufExecution::ConvBufExecution(const std::vector<Tensor *> &inputs, const st
             mResource->mAlignN = 8;
         }
         /* Tensor-core path (gemm_tc_buf.cl): NVIDIA sm_70+ (the runtime reports the compute
-         * capability only there), fp32 buffers, a session that allows reduced precision
-         * (Normal or Low: the operands are rounded to fp16, the sums fp32), Cin % 32 == 0,
-         * Cout % 64 == 0, no PReLU. MNN_CONV1X1_TC=0 disables it, MNN_CONV1X1_TC_BN=64|128
-         * forces the N tile. The fp32 weights stay for the inputs too small for it (onResize). */
-        static int s_tc = -1;
-        if (s_tc < 0) {
-            const char* e = std::getenv("MNN_CONV1X1_TC");
-            s_tc = (e && e[0] == '0') ? 0 : 1;
-        }
+         * capability only there), fp32 buffers, a session that opted in and allows reduced
+         * precision (useTensorCores: the operands are rounded to fp16, the sums fp32),
+         * Cin % 32 == 0, Cout % 64 == 0, no PReLU. MNN_CONV1X1_TC=0|1 overrides the opt-in,
+         * MNN_CONV1X1_TC_BN=64|128 forces the N tile. The fp32 weights stay for the inputs
+         * too small for it (onResize). */
         const int nvsm = mOpenCLBackend->getOpenCLRuntime()->getNvComputeCapability();
         const int ci = mResource->mInputChannel, co = mResource->mOutputChannel;
-        if (s_tc && isConv1x1 && nvsm >= 70 && mOpenCLBackend->getPrecision() == BackendConfig::Precision_High &&
-            mOpenCLBackend->getRequestedPrecision() != BackendConfig::Precision_High && !mResource->mPrelu &&
-            ci % 32 == 0 && co % 64 == 0 && weightSize >= ci * co) {
+        if (isConv1x1 && nvsm >= 70 && mOpenCLBackend->getPrecision() == BackendConfig::Precision_High &&
+            mOpenCLBackend->useTensorCores("MNN_CONV1X1_TC") && !mResource->mPrelu && ci % 32 == 0 &&
+            co % 64 == 0 && weightSize >= ci * co) {
             const char* eb = std::getenv("MNN_CONV1X1_TC_BN");
             int BN = (nvsm >= 75 && co % 128 == 0 && co >= 2048) ? 128 : 64;
             if (eb && (atoi(eb) == 64 || (atoi(eb) == 128 && nvsm >= 75 && co % 128 == 0))) {

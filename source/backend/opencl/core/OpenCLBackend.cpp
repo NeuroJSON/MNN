@@ -7,6 +7,7 @@
 //
 
 #include "backend/opencl/core/OpenCLBackend.hpp"
+#include <cstdlib>
 #include "MNN_generated.h"
 
 #include "core/BufferAllocator.hpp"
@@ -293,6 +294,17 @@ std::map<std::pair<OpType, GpuMemObject>, OpenCLBackend::Creator*>* gCreator() {
     std::call_once(once, [&]() { creators = new std::map<std::pair<OpType, GpuMemObject>, OpenCLBackend::Creator*>; });
     return creators;
 };
+
+bool OpenCLBackend::useTensorCores(const char* env) const {
+    const char* e = std::getenv(env);
+    if (e && e[0] == '0') {
+        return false;
+    }
+    if (e && e[0] == '1') {
+        return true;
+    }
+    return mCLRuntime->hint().gpuTensorCores > 0 && mRequestedPrecision != BackendConfig::Precision_High;
+}
 
 OpenCLBackend::OpenCLBackend(BackendConfig::PrecisionMode precision, BackendConfig::MemoryMode memory, int gpuMode, const CLRuntime *runtime)
     : Backend(MNN_FORWARD_OPENCL) {

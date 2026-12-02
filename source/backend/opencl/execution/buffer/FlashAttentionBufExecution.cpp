@@ -42,17 +42,13 @@ ErrorCode FlashAttentionBufExecution::onEncode(const std::vector<Tensor*>& input
         }
     }
     /* tensor cores: NVIDIA sm_75+ (the runtime reports the compute capability only
-     * there), fp32 buffers, a session that allows reduced precision (fp16 operands, fp32
-     * sums), D a multiple of 16; MNN_ATTENTION_TC=0 disables them */
-    static int s_tc = -1;
-    if (s_tc < 0) {
-        const char* e = std::getenv("MNN_ATTENTION_TC");
-        s_tc = (e && e[0] == '0') ? 0 : 1;
-    }
+     * there), fp32 buffers, a session that opted in and allows reduced precision
+     * (useTensorCores: fp16 operands, fp32 sums), D a multiple of 16;
+     * MNN_ATTENTION_TC=0|1 overrides the opt-in */
     const int nvsm = runtime->getNvComputeCapability();
-    const bool tc = s_tc && nvsm >= 75 && D % 16 == 0 && D <= 128 &&
+    const bool tc = nvsm >= 75 && D % 16 == 0 && D <= 128 &&
                     mOpenCLBackend->getPrecision() == BackendConfig::Precision_High &&
-                    mOpenCLBackend->getRequestedPrecision() != BackendConfig::Precision_High;
+                    mOpenCLBackend->useTensorCores("MNN_ATTENTION_TC");
     std::set<std::string> options = {"-DHD=" + std::to_string(D)};
     if (!hasMask) {
         options.emplace("-DNO_MASK");
