@@ -126,6 +126,11 @@ public:
     BackendConfig::PrecisionMode getPrecision() const {
         return mPrecision;
     }
+    /* the precision the session asked for: getPrecision() is High on devices without fp16,
+     * whatever was asked; kernels that compute in fp16 there (the tensor cores) check this */
+    BackendConfig::PrecisionMode getRequestedPrecision() const {
+        return mRequestedPrecision;
+    }
 
     BackendConfig::MemoryMode getMemory() const {
         return mMemory;
@@ -183,6 +188,7 @@ private:
 
     mutable std::pair<int, std::shared_ptr<cl::Buffer>> mHostBuffer;
     BackendConfig::PrecisionMode mPrecision;
+    BackendConfig::PrecisionMode mRequestedPrecision = BackendConfig::Precision_High;
     BackendConfig::MemoryMode mMemory;
     bool mIsCreateError{false};
     mutable std::vector<RecordInfo> mRecordings;

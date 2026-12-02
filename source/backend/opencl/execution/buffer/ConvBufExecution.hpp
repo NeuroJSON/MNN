@@ -52,6 +52,9 @@ struct ConvBufResource {
     int mNumQuantBit = 0;
     int mAlignK = 1;
     int mAlignN = 1;
+    /* tensor-core 1x1 path (NVIDIA): fp16 weights in gemm_tc_buf.cl's tile order, the N tile */
+    std::shared_ptr<cl::Buffer> mTcWeight;
+    int mTcBN = 0;
 };
 
 class ConvBufCommonExecution {
@@ -93,6 +96,9 @@ private:
     std::vector<uint32_t> mPostGlobalWorkSize{1, 1, 1};
     std::vector<uint32_t> mPostLocalWorkSize{1, 1, 1, 1};
     const float* mFilterDataPtr = nullptr;
+    std::shared_ptr<KernelWrap> mTcKernel;
+    std::vector<uint32_t> mTcGws{1, 1};
+    std::vector<uint32_t> mTcLws{1, 1};
     
 private:
     int mAlignM = 1;

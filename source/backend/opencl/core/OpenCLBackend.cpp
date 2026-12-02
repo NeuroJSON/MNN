@@ -300,6 +300,7 @@ OpenCLBackend::OpenCLBackend(BackendConfig::PrecisionMode precision, BackendConf
     mGpuMode = gpuMode;
     mCLRuntime = runtime;
     mOpenCLRuntime = mCLRuntime->mOpenCLRuntime;
+    mRequestedPrecision = precision;
     if(mOpenCLRuntime->isSupportedFP16()){
         mPrecision = precision;
         if(precision == BackendConfig::Precision_Low_BF16){

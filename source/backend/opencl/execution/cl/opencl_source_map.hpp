@@ -149,6 +149,9 @@ extern const char* gemm_int;
 #ifndef MNN_OPENCL_BUFFER_CLOSED
 extern const char* input_transe_buf;
 #endif
+#ifndef MNN_OPENCL_BUFFER_CLOSED
+extern const char* gemm_tc_buf;
+#endif
 extern const char* nearest;
 extern const char* depthwise_conv2d;
 #ifndef MNN_OPENCL_BUFFER_CLOSED
@@ -331,6 +334,9 @@ const std::map<std::string, const char*> OpenCLProgramMap =
 #ifndef MNN_OPENCL_BUFFER_CLOSED
   { "input_transe_buf", input_transe_buf },
 #endif
+#ifndef MNN_OPENCL_BUFFER_CLOSED
+  { "gemm_tc_buf", gemm_tc_buf },
+#endif
   { "nearest", nearest },
   { "depthwise_conv2d", depthwise_conv2d },
 #ifndef MNN_OPENCL_BUFFER_CLOSED
@@ -431,6 +437,7 @@ const std::map<std::string, std::string> OpenCLProgramMd5Map =
   { "depthwise_deconv2d", "810f69205dede9b38e4858aad621fa71" },
   { "gemm_int", "41770c2a12943f8fbdbfe259889ddf2d" },
   { "input_transe_buf", "c80482cd531add8582edc242bcbfa947" },
+  { "gemm_tc_buf", "cb50e654748dcccdda24eb627a784a02" },
   { "nearest", "e8b2081c5e50ae6d370989f816cda543" },
   { "depthwise_conv2d", "a23dd590e0bdcdd60987e8bab5ed529f" },
   { "unary_buf", "6c8bb10a4ce1c1f590af9090df421a3c" },

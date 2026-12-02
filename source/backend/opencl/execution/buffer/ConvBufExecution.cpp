@@ -15,7 +15,9 @@
 #include "core/Backend.hpp"
 #include "RasterBufExecution.hpp"
 #include "ConvBufLowMemoryExecution.hpp"
+#include "HalfRne.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <thread>
 #include <vector>
 
@@ -263,6 +265,59 @@ ConvBufExecution::ConvBufExecution(const std::vector<Tensor *> &inputs, const st
             mResource->mAlignK = 4;
             mResource->mAlignN = 8;
         }
+        /* Tensor-core path (gemm_tc_buf.cl): NVIDIA sm_70+ (the runtime reports the compute
+         * capability only there), fp32 buffers, a session that allows reduced precision
+         * (Normal or Low: the operands are rounded to fp16, the sums fp32), Cin % 32 == 0,
+         * Cout % 64 == 0, no PReLU. MNN_CONV1X1_TC=0 disables it, MNN_CONV1X1_TC_BN=64|128
+         * forces the N tile. The fp32 weights stay for the inputs too small for it (onResize). */
+        static int s_tc = -1;
+        if (s_tc < 0) {
+            const char* e = std::getenv("MNN_CONV1X1_TC");
+            s_tc = (e && e[0] == '0') ? 0 : 1;
+        }
+        const int nvsm = mOpenCLBackend->getOpenCLRuntime()->getNvComputeCapability();
+        const int ci = mResource->mInputChannel, co = mResource->mOutputChannel;
+        if (s_tc && isConv1x1 && nvsm >= 70 && mOpenCLBackend->getPrecision() == BackendConfig::Precision_High &&
+            mOpenCLBackend->getRequestedPrecision() != BackendConfig::Precision_High && !mResource->mPrelu &&
+            ci % 32 == 0 && co % 64 == 0 && weightSize >= ci * co) {
+            const char* eb = std::getenv("MNN_CONV1X1_TC_BN");
+            int BN = (nvsm >= 75 && co % 128 == 0 && co >= 2048) ? 128 : 64;
+            if (eb && (atoi(eb) == 64 || (atoi(eb) == 128 && nvsm >= 75 && co % 128 == 0))) {
+                BN = atoi(eb);
+            }
+            const int BK = 32, ksteps = ci / BK;
+            std::vector<uint16_t> w16(static_cast<size_t>(co) * ci);
+            const float* w = mFilterDataPtr;
+            auto pack = [&](int t, int nt) {
+                for (int o = t; o < co; o += nt) {
+                    for (int i = 0; i < ci; ++i) {
+                        const size_t step = static_cast<size_t>(o / BN) * ksteps + i / BK;
+                        w16[(step * BK + i % BK) * BN + o % BN] = float_to_half_rne(w[static_cast<size_t>(o) * ci + i]);
+                    }
+                }
+            };
+            const int nt = std::max(1, std::min(16, static_cast<int>(std::thread::hardware_concurrency())));
+            if (static_cast<size_t>(co) * ci < (1 << 20) || nt == 1) {
+                pack(0, 1);
+            } else {
+                std::vector<std::thread> th;
+                for (int t = 0; t < nt; ++t) {
+                    th.emplace_back(pack, t, nt);
+                }
+                for (auto& x : th) {
+                    x.join();
+                }
+            }
+            auto runtime = mOpenCLBackend->getOpenCLRuntime();
+            mResource->mTcWeight.reset(new cl::Buffer(runtime->context(), CL_MEM_READ_WRITE, w16.size() * 2));
+            cl_int err = runtime->commandQueue().enqueueWriteBuffer(*mResource->mTcWeight, CL_TRUE, 0, w16.size() * 2,
+                                                                    w16.data());
+            if (err == CL_SUCCESS) {
+                mResource->mTcBN = BN;
+            } else {
+                mResource->mTcWeight.reset();
+            }
+        }
         bool useConvGemm = isConv1x1 && mResource->mInputChannel > 32 && mResource->mOutputChannel > 64;
         if (useConvGemm) {
             mResource->mAlignK = 4;
@@ -420,6 +475,37 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor *> &inputs, const 
     mPaddings[1] = pad.first;//padX
 
     // printf("nchw %d %d %d %d, cohw %d %d %d, khw %d %d  gemm:%d \n", inputs[0]->batch(), inputs[0]->channel(), inputs[0]->height(), inputs[0]->width(), outputs[0]->channel(), outputs[0]->height(), outputs[0]->width(), mResource->mKernelWidth, mResource->mKernelHeight, mResource->mConvGemmOptLevel);
+
+    /* tensor cores: one kernel, straight from the NC4HW4 input to the output */
+    if (mResource->mTcBN > 0 && inputs.size() == 1 && batch * height * width >= 64) {
+        const int M = batch * height * width, BN = mResource->mTcBN, BM = 128, NT = 256;
+        auto runtime = mOpenCLBackend->getOpenCLRuntime();
+        std::set<std::string> options = {"-DMNN_NV_SM=" + std::to_string(runtime->getNvComputeCapability()),
+                                         "-DBN=" + std::to_string(BN)};
+        if (mResource->mRelu) {
+            options.emplace("-DRELU");
+        } else if (mResource->mRelu6) {
+            options.emplace("-DRELU6");
+        }
+        mTcKernel = runtime->buildKernel("gemm_tc_buf", "conv1x1_tc", options, mOpenCLBackend->getPrecision());
+        if (mTcKernel != nullptr) {
+            uint32_t idx = 0;
+            cl_int ret = CL_SUCCESS;
+            ret |= mTcKernel->get().setArg(idx++, openCLBuffer(input));
+            ret |= mTcKernel->get().setArg(idx++, *mResource->mTcWeight);
+            ret |= mTcKernel->get().setArg(idx++, openCLBuffer(mResource->mBias.get()));
+            ret |= mTcKernel->get().setArg(idx++, openCLBuffer(output));
+            ret |= mTcKernel->get().setArg(idx++, M);
+            ret |= mTcKernel->get().setArg(idx++, inputChannelBlocks);
+            MNN_CHECK_CL_SUCCESS(ret, "setArg ConvBuf tc");
+            mTcGws = {static_cast<uint32_t>(UP_DIV(M, BM) * NT), static_cast<uint32_t>(outChannel / BN)};
+            mTcLws = {static_cast<uint32_t>(NT), 1};
+            mOpenCLBackend->recordKernel2d(mTcKernel, mTcGws, mTcLws);
+            mOpenCLBackend->endRecord(mRecording);
+            return NO_ERROR;
+        }
+    }
+    mTcKernel.reset();
 
     std::string info = std::to_string(inputChannels) + "_" + std::to_string(outChannel) + "_" + std::to_string(mResource->mKernelHeight) + "_" + std::to_string(mResource->mKernelWidth) + "_" + std::to_string(mResource->mStrides[0]) + "_" + std::to_string(mResource->mStrides[1]) + "_" + std::to_string(mResource->mDilations[0]) + "_" + std::to_string(mResource->mDilations[1]);
 
@@ -838,6 +924,20 @@ ErrorCode ConvBufExecution::onExecute(const std::vector<Tensor *> &inputs, const
             }
             mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueCopyBuffer(openCLBuffer(inputs[2]), openCLBuffer(mResource->mBias.get()), 0, 0, buffer_size);
         }
+    }
+    if (mTcKernel) {
+        if (mOpenCLBackend->isUseRecordQueue()) {
+            mOpenCLBackend->addRecord(mRecording, mOpRecordUpdateInfo);
+            return NO_ERROR;
+        }
+#ifdef ENABLE_OPENCL_TIME_PROFILER
+        cl::Event event;
+        runKernel2D(mTcKernel, mTcGws, mTcLws, mOpenCLBackend->getOpenCLRuntime(), &event);
+        mOpenCLBackend->getOpenCLRuntime()->pushEvent({"ConvBuf2D-tc", event});
+#else
+        runKernel2D(mTcKernel, mTcGws, mTcLws, mOpenCLBackend->getOpenCLRuntime());
+#endif
+        return NO_ERROR;
     }
 #ifdef ENABLE_OPENCL_TIME_PROFILER
     if (mPreKernel) {
