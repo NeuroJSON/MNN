@@ -6,8 +6,9 @@
 //    inputs  x [..., Nin, Ci] (float), nbr [KV, M] (int32: the input row of each of
 //            the KV kernel offsets of each output row; out of [0, Nin) = absent)
 //    output  [..., M, Co] = bias + sum_k x[..., nbr[k, m], :] W[k]
-//  The parameter is a Convolution3D: common inputCount Ci, outputCount Co,
-//  kernels (KV = their product), weight [KV][Ci][Co], bias [Co]. Without nbr (KV = 1)
+//  The parameter is a Convolution2D (so the converter can store its weights outside
+//  the model file, and fp16 or quantized): common inputCount Ci, outputCount Co,
+//  KV = kernelX * kernelY, weight [KV][Ci][Co], bias [Co]. Without nbr (KV = 1)
 //  row m reads row m: a linear layer on row-major rows (no NC4HW4 conversions).
 //
 
@@ -21,10 +22,10 @@ public:
     virtual bool onComputeSize(const MNN::Op* op, const std::vector<Tensor*>& inputs,
                                const std::vector<Tensor*>& outputs) const override {
         if (inputs.size() < 1 || inputs.size() > 2 || outputs.size() != 1 ||
-            op->main_type() != OpParameter_Convolution3D) {
+            op->main_type() != OpParameter_Convolution2D) {
             return false;
         }
-        auto param = op->main_as_Convolution3D();
+        auto param = op->main_as_Convolution2D();
         auto x = inputs[0];
         auto nbr = inputs.size() > 1 ? inputs[1] : nullptr;
         const int d = x->dimensions();
@@ -49,7 +50,7 @@ public:
     }
     virtual float onComputeFlops(const MNN::Op* op, const std::vector<Tensor*>& inputs,
                                  const std::vector<Tensor*>& outputs) const override {
-        auto c = op->main_as_Convolution3D()->common();
+        auto c = op->main_as_Convolution2D()->common();
         return (float)outputs[0]->elementSize() * (inputs.size() > 1 ? inputs[1]->length(0) : 1) * c->inputCount() / 1024.0f / 1024.0f;
     }
 };

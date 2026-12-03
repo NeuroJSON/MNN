@@ -14,6 +14,7 @@
 
 #include "backend/opencl/execution/image/CommonExecution.hpp"
 #include "backend/opencl/execution/buffer/HalfRne.hpp"
+#include "core/ConvolutionCommon.hpp"
 #include "core/Macro.h"
 #include <algorithm>
 #include <cstdlib>
@@ -28,14 +29,14 @@ public:
     SparseConvBufExecution(const MNN::Op* op, Backend* backend) : CommonExecution(backend, op) {
         mOpenCLBackend = static_cast<OpenCLBackend*>(backend);
         auto runtime = mOpenCLBackend->getOpenCLRuntime();
-        auto p = op->main_as_Convolution3D();
+        auto p = op->main_as_Convolution2D();
         mCi = p->common()->inputCount();
         mCo = p->common()->outputCount();
-        mKV = 1;
-        for (int k : *p->common()->kernels()) {
-            mKV *= k;
-        }
-        const float* w = p->weight()->data();
+        mKV = p->common()->kernelX() * p->common()->kernelY();
+        std::shared_ptr<ConvolutionCommon::Int8Common> quan;
+        const float* w = nullptr;
+        int nw = 0;
+        ConvolutionCommon::getConvParameters(&quan, backend, op, &w, &nw);
         std::vector<float> bias(ROUND_UP(mCo, 4), 0.0f);
         if (p->bias() && (int)p->bias()->size() == mCo) {
             ::memcpy(bias.data(), p->bias()->data(), mCo * sizeof(float));
@@ -52,15 +53,17 @@ public:
             }
             const int BK = 32, K = mKV * mCi, ksteps = K / BK;
             std::vector<uint16_t> w16((size_t)mCo * K);
+            /* the fp32 weights row by row ([K][Co]: each thread its rows, read in order) */
             auto pack = [&](int t, int nt) {
-                for (int o = t; o < mCo; o += nt) {
-                    for (int kk = 0; kk < K; ++kk) {
+                for (int kk = t; kk < K; kk += nt) {
+                    const float* wr = w + (size_t)kk * mCo;
+                    for (int o = 0; o < mCo; ++o) {
                         const size_t step = (size_t)(o / BN) * ksteps + kk / BK;
-                        w16[(step * BK + kk % BK) * BN + o % BN] = float_to_half_rne(w[(size_t)kk * mCo + o]);
+                        w16[(step * BK + kk % BK) * BN + o % BN] = float_to_half_rne(wr[o]);
                     }
                 }
             };
-            const int nt = std::max(1, std::min(16, (int)std::thread::hardware_concurrency()));
+            const int nt = (size_t)K * mCo < (1 << 18) ? 1 : std::max(1, std::min(16, (int)std::thread::hardware_concurrency()));
             std::vector<std::thread> th;
             for (int t = 0; t < nt; ++t) {
                 th.emplace_back(pack, t, nt);
@@ -170,15 +173,16 @@ class SparseConvBufCreator : public OpenCLBackend::Creator {
 public:
     virtual Execution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                 const MNN::Op* op, Backend* backend) const override {
-        auto p = op->main_as_Convolution3D();
-        if (nullptr == p || nullptr == p->common() || nullptr == p->weight() || nullptr == p->common()->kernels()) {
+        auto p = op->main_as_Convolution2D();
+        if (nullptr == p || nullptr == p->common()) {
             return nullptr;
         }
-        int kv = 1;
-        for (int k : *p->common()->kernels()) {
-            kv *= k;
-        }
-        if ((size_t)kv * p->common()->inputCount() * p->common()->outputCount() != p->weight()->size()) {
+        std::shared_ptr<ConvolutionCommon::Int8Common> quan;
+        const float* w = nullptr;
+        int nw = 0;
+        ConvolutionCommon::getConvParameters(&quan, backend, op, &w, &nw);
+        const size_t kv = (size_t)p->common()->kernelX() * p->common()->kernelY();
+        if (nullptr == w || kv * p->common()->inputCount() * p->common()->outputCount() != (size_t)nw) {
             return nullptr;
         }
         return new SparseConvBufExecution(op, backend);

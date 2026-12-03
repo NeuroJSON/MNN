@@ -40,13 +40,14 @@ public:
         const int kv = winfo->dim[0], ci = winfo->dim[1], co = winfo->dim[2];
         std::unique_ptr<OpT> op(new OpT);
         op->type = OpType_SparseConv3D;
-        op->main.type = OpParameter_Convolution3D;
-        auto param = new Convolution3DT;
+        op->main.type = OpParameter_Convolution2D;   /* external weights, fp16 storage */
+        auto param = new Convolution2DT;
         op->main.value = param;
-        param->common.reset(new Convolution3DCommonT);
+        param->common.reset(new Convolution2DCommonT);
         param->common->inputCount = ci;
         param->common->outputCount = co;
-        param->common->kernels = kv == 27 ? std::vector<int>{3, 3, 3} : std::vector<int>{kv, 1, 1};
+        param->common->kernelX = kv;
+        param->common->kernelY = 1;
         param->weight.assign(wptr, wptr + (size_t)kv * ci * co);
         param->bias.assign(co, 0.0f);
         if ((int)inputs.size() > wi + 1) {
@@ -63,7 +64,6 @@ public:
             return nullptr;
         }
         if (linear) {
-            param->common->kernels = {1, 1, 1};
             auto newExpr = Expr::create(op.get(), {inputs[0]});
             newExpr->setName(expr->name());
             return newExpr;

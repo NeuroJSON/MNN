@@ -40,13 +40,14 @@ public:
         }
         std::unique_ptr<MNN::OpT> op(new MNN::OpT);
         op->type = MNN::OpType_SparseConv3D;
-        op->main.type = MNN::OpParameter_Convolution3D;
-        auto p = new MNN::Convolution3DT;
+        op->main.type = MNN::OpParameter_Convolution2D;
+        auto p = new MNN::Convolution2DT;
         op->main.value = p;
-        p->common.reset(new MNN::Convolution3DCommonT);
+        p->common.reset(new MNN::Convolution2DCommonT);
         p->common->inputCount = Ci;
         p->common->outputCount = Co;
-        p->common->kernels = linear ? std::vector<int>{1, 1, 1} : std::vector<int>{3, 3, 3};
+        p->common->kernelX = KV;
+        p->common->kernelY = 1;
         p->weight = w;
         p->bias = bias;
         auto X = _Input({B, Nin, Ci}, NCHW, halide_type_of<float>());

@@ -10,6 +10,7 @@
 #include "backend/cpu/CPUBackend.hpp"
 #include "backend/cpu/compute/CommonOptFunction.h"
 #include "core/Concurrency.h"
+#include "core/ConvolutionCommon.hpp"
 #include "core/Macro.h"
 #include <cstring>
 #include <vector>
@@ -19,14 +20,17 @@ namespace MNN {
 class CPUSparseConv3D : public Execution {
 public:
     CPUSparseConv3D(Backend* b, const Op* op) : Execution(b) {
-        auto p = op->main_as_Convolution3D();
+        auto p = op->main_as_Convolution2D();
         mCi = p->common()->inputCount();
         mCo = p->common()->outputCount();
-        mKV = 1;
-        for (int k : *p->common()->kernels()) {
-            mKV *= k;
+        mKV = p->common()->kernelX() * p->common()->kernelY();
+        std::shared_ptr<ConvolutionCommon::Int8Common> quan;
+        const float* w = nullptr;
+        int n = 0;
+        ConvolutionCommon::getConvParameters(&quan, b, op, &w, &n);
+        if (w) {
+            mWeight.assign(w, w + n);
         }
-        mWeight.assign(p->weight()->data(), p->weight()->data() + p->weight()->size());
         mBias.assign(mCo, 0.0f);
         if (p->bias() && (int)p->bias()->size() == mCo) {
             ::memcpy(mBias.data(), p->bias()->data(), mCo * sizeof(float));
@@ -90,8 +94,8 @@ class CPUSparseConv3DCreator : public CPUBackend::Creator {
 public:
     virtual Execution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                 const MNN::Op* op, Backend* backend) const override {
-        if (static_cast<CPUBackend*>(backend)->functions()->bytes != 4 || nullptr == op->main_as_Convolution3D() ||
-            nullptr == op->main_as_Convolution3D()->weight()) {
+        if (static_cast<CPUBackend*>(backend)->functions()->bytes != 4 || nullptr == op->main_as_Convolution2D() ||
+            nullptr == op->main_as_Convolution2D()->common()) {
             return nullptr;
         }
         auto e = new CPUSparseConv3D(backend, op);
