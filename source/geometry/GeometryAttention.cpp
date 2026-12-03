@@ -2,24 +2,43 @@
 //  GeometryAttention.cpp
 //  MNN
 //
-//  The general Attention (OpCommonUtils::isGeneralAttention: no KV cache, cross
-//  attention or a key padding mask) on backends without a fused kernel for it, as
+//  The general Attention (OpCommonUtils::isGeneralAttention: no KV cache) on backends
+//  without a fused kernel for it, as
 //
 //    S = (Q * scale) K^T + mask,  P = softmax(S),  out = P V
 //
 //  with BatchMatMul's geometry and a Softmax, the heads moved next to the batch by
-//  region views. OpenCL keeps the op (its flash attention), and the LLM attention
-//  (KV cache, or a full mask over equal lengths) goes to the backends as before.
+//  region views; per batch item and group of heads, so that no score tensor passes 2^28
+//  values (MNN's byte offsets are 32-bit: 12 heads of 8320 x 8320 scores, 3.3 GB,
+//  crashed). OpenCL keeps the op (its flash attention), and the LLM attention (KV
+//  cache) goes to the backends as before.
 //
 
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <mutex>
 #include "core/OpCommonUtils.hpp"
 #include "geometry/GeometryComputer.hpp"
 #include "geometry/GeometryComputerUtils.hpp"
 
 namespace MNN {
+
+/* one region of a view: size [3] from src (offset, strides) to (offset, strides) */
+static Tensor::InsideDescribe::Region viewRegion(Tensor* src, const int size[3], int srcOffset, const int srcStride[3],
+                                                 int dstOffset, const int dstStride[3]) {
+    Tensor::InsideDescribe::Region r;
+    r.origin = src;
+    for (int i = 0; i < 3; ++i) {
+        r.size[i] = size[i];
+        r.src.stride[i] = srcStride[i];
+        r.dst.stride[i] = dstStride[i];
+    }
+    r.src.offset = srcOffset;
+    r.dst.offset = dstOffset;
+    return r;
+}
 
 /* one region of a view: [A, C, D] at srcOffset of src -> [C, A, D] at dstOffset */
 static Tensor::InsideDescribe::Region swapRegion(Tensor* src, int A, int C, int D, int srcOffset, int dstOffset) {
@@ -122,55 +141,90 @@ public:
             }
         }
         auto bmm = GeometryComputer::search(OpType_BatchMatMul, Runtime::Compiler_Loop);
-        /* a batch item at a time, so the [H, Lq, Lk] scores of only one are alive */
+        /* G heads a step: G * Lq * Lk <= 2^28 (MNN_ATTENTION_SPLIT_LOG2: another power of
+         * two, for tests). One head's scores over the budget: refused. Only whole-axis views
+         * (the heads swapped with the tokens) and contiguous slices of real tensors: a view of
+         * part of an axis, e.g. 3 of 4 heads straight from Q, read wrong rows */
+        const char* se = std::getenv("MNN_ATTENTION_SPLIT_LOG2");
+        const int64_t E = (int64_t)1 << (se ? std::max(1, std::min(40, atoi(se))) : 28);
+        int G = (int)std::max<int64_t>(1, std::min<int64_t>(H, E / ((int64_t)Lq * Lk)));
+        if (G < H && ms[1] != 0) {
+            G = 1;   /* a mask per head: a view of some of its heads is part of an axis */
+        }
+        if ((int64_t)Lq * Lk > E) {
+            MNN_ERROR("Attention: %d x %d scores a head, over the decomposition's 2^%d\n", Lq, Lk,
+                      (int)std::log2((double)E));
+            return false;
+        }
+        /* a contiguous slice [1, g, L, D] of a real [1, H, L, D] */
+        auto slice = [&](Tensor* all, int h0, int g, int L) {
+            auto t = make({1, g, L, D});
+            const int size[3] = {1, 1, g * L * D}, st[3] = {0, 0, 1};
+            makeVirtual(t, {viewRegion(all, size, h0 * L * D, st, 0, st)});
+            return t;
+        };
+        /* a real copy of a virtual tensor: max(x, x) */
+        auto real = [&](Tensor* v, const std::vector<int>& shape) {
+            auto t = make(shape);
+            res.command.emplace_back(GeometryComputerUtils::makeBinary(BinaryOpOperation_MAXIMUM, v, v, t));
+            return t;
+        };
         std::vector<Tensor::InsideDescribe::Region> outRegions;
         for (int b = 0; b < B; ++b) {
-            /* heads before the tokens: [1, H, L, D] */
-            auto qt = make({1, H, Lq, D});
-            auto kt = make({1, H, Lk, D});
-            auto vt = make({1, H, Lk, D});
-            makeVirtual(qt, {swapRegion(query, Lq, H, D, b * Lq * H * D, 0)});
-            makeVirtual(kt, {swapRegion(key, Lk, H, D, b * Lk * H * D, 0)});
-            makeVirtual(vt, {swapRegion(value, Lk, H, D, b * Lk * H * D, 0)});
+            /* heads before the tokens, whole (a view of part of an axis reads wrong rows):
+               [1, H, L, D], real, the queries scaled */
+            auto qv = make({1, H, Lq, D});
+            auto kv = make({1, H, Lk, D});
+            auto vv = make({1, H, Lk, D});
+            makeVirtual(qv, {swapRegion(query, Lq, H, D, b * Lq * H * D, 0)});
+            makeVirtual(kv, {swapRegion(key, Lk, H, D, b * Lk * H * D, 0)});
+            makeVirtual(vv, {swapRegion(value, Lk, H, D, b * Lk * H * D, 0)});
             auto qs = make({1, H, Lq, D});
-            res.command.emplace_back(GeometryComputerUtils::makeBinary(BinaryOpOperation_MUL, qt, scale.get(), qs));
-            auto sc = make({1, H, Lq, Lk});
-            if (!bmm->onCompute(helperOp(0), {qs, kt}, {sc}, context, res)) {
-                return false;
+            res.command.emplace_back(GeometryComputerUtils::makeBinary(BinaryOpOperation_MUL, qv, scale.get(), qs));
+            Tensor* kt = G < H ? real(kv, {1, H, Lk, D}) : kv;
+            Tensor* vt = G < H ? real(vv, {1, H, Lk, D}) : vv;
+            std::vector<Tensor::InsideDescribe::Region> oRegions;
+            std::vector<Tensor*> os;
+            for (int h0 = 0; h0 < H; h0 += G) {
+                const int g = std::min(G, H - h0);
+                Tensor* qg = G < H ? slice(qs, h0, g, Lq) : qs;
+                Tensor* kg = G < H ? slice(kt, h0, g, Lk) : kt;
+                Tensor* vg = G < H ? slice(vt, h0, g, Lk) : vt;
+                auto sc = make({1, g, Lq, Lk});
+                if (!bmm->onCompute(helperOp(0), {qg, kg}, {sc}, context, res)) {
+                    return false;
+                }
+                Tensor* logits = sc;
+                if (inputs.size() > 3) {
+                    /* the mask broadcast to [1, g, Lq, Lk] */
+                    auto m4 = make({1, g, Lq, Lk});
+                    const int size[3] = {g, Lq, Lk}, ss[3] = {ms[1], ms[2], 1}, ds[3] = {Lq * Lk, Lk, 1};
+                    makeVirtual(m4, {viewRegion(inputs[3], size, b * ms[0] + h0 * ms[1], ss, 0, ds)});
+                    logits = make({1, g, Lq, Lk});
+                    res.command.emplace_back(GeometryComputerUtils::makeBinary(BinaryOpOperation_ADD, sc, m4, logits));
+                }
+                auto p = make({1, g, Lq, Lk});
+                std::shared_ptr<Command> cmd(new Command);
+                cmd->op = helperOp(2);
+                cmd->inputs = {logits};
+                cmd->outputs = {p};
+                res.command.emplace_back(std::move(cmd));
+                auto o = make({1, g, Lq, D});
+                if (!bmm->onCompute(helperOp(1), {p, vg}, {o}, context, res)) {
+                    return false;
+                }
+                const int size[3] = {1, 1, g * Lq * D}, st[3] = {0, 0, 1};
+                oRegions.emplace_back(viewRegion(o, size, 0, st, h0 * Lq * D, st));
+                os.push_back(o);
             }
-            Tensor* logits = sc;
-            if (inputs.size() > 3) {
-                /* the mask broadcast to [1, H, Lq, Lk] */
-                auto m4 = make({1, H, Lq, Lk});
-                Tensor::InsideDescribe::Region r;
-                r.origin = inputs[3];
-                r.size[0] = H;
-                r.size[1] = Lq;
-                r.size[2] = Lk;
-                r.src.offset = b * ms[0];
-                r.src.stride[0] = ms[1];
-                r.src.stride[1] = ms[2];
-                r.src.stride[2] = 1;
-                r.dst.offset = 0;
-                r.dst.stride[0] = Lq * Lk;
-                r.dst.stride[1] = Lk;
-                r.dst.stride[2] = 1;
-                makeVirtual(m4, {r});
-                logits = make({1, H, Lq, Lk});
-                res.command.emplace_back(GeometryComputerUtils::makeBinary(BinaryOpOperation_ADD, sc, m4, logits));
+            /* the groups' outputs as one real [1, H, Lq, D], then the tokens back before the heads */
+            Tensor* oall = os[0];
+            if (os.size() > 1) {
+                auto ov = make({1, H, Lq, D});
+                makeVirtual(ov, std::move(oRegions));
+                oall = real(ov, {1, H, Lq, D});
             }
-            auto p = make({1, H, Lq, Lk});
-            std::shared_ptr<Command> cmd(new Command);
-            cmd->op = helperOp(2);
-            cmd->inputs = {logits};
-            cmd->outputs = {p};
-            res.command.emplace_back(std::move(cmd));
-            auto o = make({1, H, Lq, D});
-            if (!bmm->onCompute(helperOp(1), {p, vt}, {o}, context, res)) {
-                return false;
-            }
-            /* out [B, Lq, H * D]: the tokens back before the heads */
-            outRegions.emplace_back(swapRegion(o, H, Lq, D, 0, b * Lq * H * D));
+            outRegions.emplace_back(swapRegion(oall, H, Lq, D, 0, b * Lq * H * D));
         }
         makeVirtual(outputs[0], std::move(outRegions));
         return true;

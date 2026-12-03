@@ -2,14 +2,15 @@
 //  GeneralAttentionTest.cpp
 //  MNNTests
 //
-//  The general Attention (OpCommonUtils::isGeneralAttention): no KV cache, keys of
-//  another length than the queries (cross attention), additive float masks broadcast
-//  over batch, heads and queries -- OpenCL's flash attention, GeometryAttention's
-//  decomposition elsewhere -- against a direct fp64 computation.
+//  The general Attention (OpCommonUtils::isGeneralAttention): no KV cache, self and
+//  cross attention, additive float masks broadcast over batch, heads and queries --
+//  OpenCL's flash attention, GeometryAttention's decomposition elsewhere -- against a
+//  direct fp64 computation.
 //
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/ExprCreator.hpp>
 #include <cmath>
+#include <cstdlib>
 #include <vector>
 #include "MNNTestSuite.h"
 #include "MNN_generated.h"
@@ -133,12 +134,23 @@ public:
             {2, 33, 70, 2, 64, 2},     /* a mask per batch and query */
             {1, 130, 77, 4, 16, 3},    /* a mask per head */
             {3, 100, 137, 2, 64, 1},   /* cross attention, several batch items, a key mask */
+            {1, 96, 96, 2, 64, 2},     /* self attention, a full mask (e.g. windows) */
+            {2, 70, 70, 3, 32, 0},     /* self attention, no mask */
         };
-        for (auto& c : cases) {
-            if (!check(c[0], c[1], c[2], c[3], c[4], c[5], precision)) {
-                return false;
+        /* then with GeometryAttention's budget at 2^15 scores a step: the heads in groups
+           (the CPU's decomposition of 12 heads of 8320 x 8320 is split that way) */
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1) {
+                setenv("MNN_ATTENTION_SPLIT_LOG2", "15", 1);
+            }
+            for (auto& c : cases) {
+                if (!check(c[0], c[1], c[2], c[3], c[4], c[5], precision)) {
+                    unsetenv("MNN_ATTENTION_SPLIT_LOG2");
+                    return false;
+                }
             }
         }
+        unsetenv("MNN_ATTENTION_SPLIT_LOG2");
         return true;
     }
 };

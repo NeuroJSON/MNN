@@ -912,7 +912,6 @@ bool OpCommonUtils::isGeneralAttention(const Op* op, const std::vector<Tensor*>&
             return false;
         }
     }
-    bool keyMask = false;
     if (inputs.size() == 4) {
         auto m = inputs[3];
         const int md = m->dimensions();
@@ -926,8 +925,7 @@ bool OpCommonUtils::isGeneralAttention(const Op* op, const std::vector<Tensor*>&
                 return false;
             }
         }
-        keyMask = md < 2 || m->length(md - 2) == 1;
     }
-    return Lq != Lk || (keyMask && Lq > 1);
+    return true;
 }
 } // namespace MNN

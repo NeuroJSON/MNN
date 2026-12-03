@@ -67,11 +67,12 @@ public:
     static Execution* createExecutionWithExternal(Backend* backend, const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                                   const MNN::Op* op, FileLoader* externalFile, std::shared_ptr<BufferStorage>& tmpstore);
     static DataType convertDataType(halide_type_t type);
-    /* Attention without a KV cache whose keys are not the queries (cross attention) or
-     * whose float mask has one row for all queries (a key padding mask): the general
-     * form, done by OpenCL's flash attention and by GeometryAttention's MatMul /
-     * Softmax decomposition elsewhere. Any other Attention is the LLM one, unchanged.
-     * Q [B, Lq, H, D], K and V [B, Lk, H, D], the mask broadcast to [B, H, Lq, Lk]. */
+    /* Attention without a KV cache (self or cross attention, an optional additive float
+     * mask, e.g. a key padding or a window mask): the general form, done by OpenCL's
+     * flash attention and by GeometryAttention's MatMul / Softmax decomposition
+     * elsewhere (the LLM path's kv_cache = false is unfinished). With a KV cache it is
+     * the LLM one, unchanged. Q [B, Lq, H, D], K and V [B, Lk, H, D], the mask broadcast
+     * to [B, H, Lq, Lk]. */
     static bool isGeneralAttention(const Op* op, const std::vector<Tensor*>& inputs);
 
 };
