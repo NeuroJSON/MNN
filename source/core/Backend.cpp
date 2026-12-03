@@ -9,6 +9,7 @@
 #include "core/Backend.hpp"
 #include <stdio.h>
 #include <mutex>
+#include <set>
 #include "MNN_generated.h"
 #include "backend/cpu/CPUTensorConvert.hpp"
 #include "core/Macro.h"
@@ -94,10 +95,22 @@ const RuntimeCreator* MNNGetExtraRuntimeCreator(MNNForwardType type) {
     if (!iter->second.second) {
         return iter->second.first;
     }
+    /* a backend that passed the check once is not checked again: the check builds a
+       whole runtime (for OpenCL a context on the GPU) at every lookup */
+    static std::mutex gCheckedMutex;
+    static std::set<MNNForwardType> gChecked;
+    {
+        std::lock_guard<std::mutex> lck(gCheckedMutex);
+        if (gChecked.count(type)) {
+            return iter->second.first;
+        }
+    }
     Backend::Info info;
     info.type = type;
     std::shared_ptr<Runtime> bn(iter->second.first->onCreate(info));
     if (nullptr != bn.get()) {
+        std::lock_guard<std::mutex> lck(gCheckedMutex);
+        gChecked.insert(type);
         return iter->second.first;
     }
     return nullptr;

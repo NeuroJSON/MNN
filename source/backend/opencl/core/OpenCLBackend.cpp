@@ -57,6 +57,21 @@ CLRuntime::CLRuntime(const Backend::Info& info){
     }
     
     mOpenCLRuntime.reset(new OpenCLRuntime(platform_size, platform_id, device_id, context_ptr, hint()));
+    /* no device asked for (MNNGetExtraRuntimeCreator's check, or a session without a
+       shared context): when the first GPU cannot take a context (its memory full, say),
+       the platform's next one */
+    const bool chosen = nullptr != info.user && nullptr != info.user->sharedContext;
+    if (!chosen && mOpenCLRuntime->isCreateError()) {
+        std::vector<cl::Platform> platforms;
+        std::vector<cl::Device> gpus;
+        if (cl::Platform::get(&platforms) == CL_SUCCESS && !platforms.empty() &&
+            platforms[platform_id < (int)platforms.size() ? platform_id : 0].getDevices(CL_DEVICE_TYPE_GPU, &gpus) ==
+                CL_SUCCESS) {
+            for (int d = 1; d < (int)gpus.size() && mOpenCLRuntime->isCreateError(); ++d) {
+                mOpenCLRuntime.reset(new OpenCLRuntime(platform_size, platform_id, d, context_ptr, hint()));
+            }
+        }
+    }
     
     //Whether runtimeError
     mCLRuntimeError = mOpenCLRuntime->isCreateError();
