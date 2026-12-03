@@ -6,7 +6,8 @@
 //  a session that opted in to the tensor cores (OpenCLBackend::useTensorCores, override
 //  MNN_SPARSE_CONV_TC=0|1), with Ci % 32 == 0 and Co % 32 == 0: gemm_tc_buf.cl's
 //  sparse_conv_tc, the neighbours' rows gathered straight into the fp16 A tiles of one
-//  GEMM over K = KV * Ci; else sparse_conv_buf.cl's fp32 kernel.
+//  GEMM over K = KV * Ci; else sparse_conv_buf.cl's fp32 kernel. Without a neighbour
+//  table (KV = 1) a linear layer on row-major rows.
 //
 
 #ifndef MNN_OPENCL_BUFFER_CLOSED
@@ -44,7 +45,12 @@ public:
             mOpenCLBackend->getPrecision() == BackendConfig::Precision_High &&
             mOpenCLBackend->useTensorCores("MNN_SPARSE_CONV_TC")) {
             /* W16[Co/BN][K/BK][BK][BN], K index k * Ci + c, as conv1x1_tc */
-            const int BN = mCo % 64 == 0 ? 64 : 32, BK = 32, K = mKV * mCi, ksteps = K / BK;
+            int BN = mCo % 64 == 0 ? 64 : 32;
+            const char* eb = std::getenv("MNN_SPARSE_CONV_TC_BN");   /* 32 | 64 | 128 */
+            if (eb && (atoi(eb) == 32 || atoi(eb) == 64 || (atoi(eb) == 128 && nvsm >= 75)) && mCo % atoi(eb) == 0) {
+                BN = atoi(eb);
+            }
+            const int BK = 32, K = mKV * mCi, ksteps = K / BK;
             std::vector<uint16_t> w16((size_t)mCo * K);
             auto pack = [&](int t, int nt) {
                 for (int o = t; o < mCo; o += nt) {
@@ -80,11 +86,12 @@ public:
 
     virtual ErrorCode onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
         auto runtime = mOpenCLBackend->getOpenCLRuntime();
-        auto x = inputs[0], nbr = inputs[1], y = outputs[0];
+        auto x = inputs[0], y = outputs[0];
+        auto nbr = inputs.size() > 1 ? inputs[1] : nullptr;   /* none: row m reads row m */
         const int d = x->dimensions();
-        const int nin = x->length(d - 2), MB = nbr->length(1);
-        if (nbr->length(0) != mKV) {
-            MNN_ERROR("SparseConv3D: %d neighbour lists, the weights have %d\n", nbr->length(0), mKV);
+        const int nin = x->length(d - 2), MB = nbr ? nbr->length(1) : nin;
+        if ((nbr ? nbr->length(0) : 1) != mKV) {
+            MNN_ERROR("SparseConv3D: %d neighbour lists, the weights have %d\n", nbr ? nbr->length(0) : 1, mKV);
             return INPUT_DATA_ERROR;
         }
         int B = 1;
@@ -101,12 +108,15 @@ public:
             const int BM = 128, NT = 256;
             std::set<std::string> options = {"-DMNN_NV_SM=" + std::to_string(runtime->getNvComputeCapability()),
                                              "-DBN=" + std::to_string(mTcBN), "-DSPARSE"};
+            if (nullptr == nbr) {
+                options.emplace("-DNO_NBR");
+            }
             unit.kernel = runtime->buildKernel("gemm_tc_buf", "sparse_conv_tc", options, mOpenCLBackend->getPrecision());
             if (nullptr == unit.kernel) {
                 return NOT_SUPPORT;
             }
             ret |= unit.kernel->get().setArg(idx++, openCLBuffer(x));
-            ret |= unit.kernel->get().setArg(idx++, openCLBuffer(nbr));
+            ret |= unit.kernel->get().setArg(idx++, openCLBuffer(nbr ? nbr : x));   /* unread without one */
             ret |= unit.kernel->get().setArg(idx++, *mWeight);
             ret |= unit.kernel->get().setArg(idx++, *mBias);
             ret |= unit.kernel->get().setArg(idx++, openCLBuffer(y));
@@ -120,13 +130,16 @@ public:
             lws = {(uint32_t)NT, 1};
         } else {
             std::set<std::string> options;
+            if (nullptr == nbr) {
+                options.emplace("-DNO_NBR");
+            }
             unit.kernel = runtime->buildKernel("sparse_conv_buf", "sparse_conv", options, mOpenCLBackend->getPrecision(),
                                                x, y);
             if (nullptr == unit.kernel) {
                 return NOT_SUPPORT;
             }
             ret |= unit.kernel->get().setArg(idx++, openCLBuffer(x));
-            ret |= unit.kernel->get().setArg(idx++, openCLBuffer(nbr));
+            ret |= unit.kernel->get().setArg(idx++, openCLBuffer(nbr ? nbr : x));   /* unread without one */
             ret |= unit.kernel->get().setArg(idx++, *mWeight);
             ret |= unit.kernel->get().setArg(idx++, *mBias);
             ret |= unit.kernel->get().setArg(idx++, openCLBuffer(y));

@@ -131,9 +131,16 @@ static inline void mma_1688(float* c, uint a0, uint a1, uint b0) {
 #endif
 #endif
 
-/* the tile slot of this thread's i-th input float4: row (of BM), quad (of BK/4) */
+/* the tile slot of this thread's i-th input float4: row (of BM), quad (of BK/4); NC4HW4
+   input: consecutive threads on consecutive rows (consecutive float4s), row-major
+   (SPARSE): BK/4 consecutive threads on one row's quads */
+#ifdef SPARSE
+#define A_ROW(e) ((e) / (BK / 4))
+#define A_QUAD(e) ((e) % (BK / 4))
+#else
 #define A_ROW(e) ((e) % BM)
 #define A_QUAD(e) ((e) / BM)
+#endif
 
 static inline void load_a(const int s, float4* ra, __global const float4* restrict input, const int m,
                           const int M) {
@@ -145,22 +152,26 @@ static inline void load_a(const int s, float4* ra, __global const float4* restri
 }
 
 #ifdef SPARSE
-/* the input quads of step s: input row nbr[k][mm] of batch item base / Nin */
+/* the input quads of step s: for each of this thread's APT slots, input row nbr[k][mm]
+   (or mm without a table: NO_NBR) of its row's batch item (base = item * Nin) */
 static inline void load_a_sparse(const int s, float4* ra, __global const float4* restrict input,
-                                 __global const int* restrict nbr, const int m, const int M, const int MB,
-                                 const int mm, const int base, const int Nin, const int Ci4) {
+                                 __global const int* restrict nbr, const int* rm, const int* rb,
+                                 const int MB, const int Nin, const int Ci4) {
     const int spo = (Ci4 * 4) / BK;
     const int k = s / spo;
     const int qb = (s - k * spo) * (BK / 4);
-    const int r = m < M ? nbr[(size_t)k * MB + mm] : -1;
-    const bool ok = r >= 0 && r < Nin;
-    __global const float4* row = input + (size_t)(base + (ok ? r : 0)) * Ci4 + qb;
 #pragma unroll
     for (int i = 0; i < APT; ++i) {
-        ra[i] = ok ? row[A_QUAD(get_local_id(0) + i * NT)] : (float4)(0.0f);
+#ifdef NO_NBR
+        const int r = rm[i];
+#else
+        const int r = rm[i] >= 0 ? nbr[(size_t)k * MB + rm[i]] : -1;
+#endif
+        const bool ok = r >= 0 && r < Nin;
+        ra[i] = ok ? input[(size_t)(rb[i] + r) * Ci4 + qb + A_QUAD(get_local_id(0) + i * NT)] : (float4)(0.0f);
     }
 }
-#define LOAD_A(s) load_a_sparse((s), ra, input, nbr, am, M, MB, amm, abase, Nin, Ci4)
+#define LOAD_A(s) load_a_sparse((s), ra, input, nbr, arm, arb, MB, Nin, Ci4)
 #else
 #define LOAD_A(s) load_a((s), ra, input, am, M)
 #endif
@@ -240,8 +251,14 @@ void conv1x1_tc(__global const float4* restrict input,
     const int am = m0 + A_ROW(tid);
 
 #ifdef SPARSE
-    const int amm = am % MB;
-    const int abase = (am / MB) * Nin;
+    /* each slot's output row within its batch item (-1 past M) and the item's first input row */
+    int arm[APT], arb[APT];
+#pragma unroll
+    for (int i = 0; i < APT; ++i) {
+        const int m = m0 + A_ROW(tid + i * NT);
+        arm[i] = m < M ? m % MB : -1;
+        arb[i] = m < M ? (m / MB) * Nin : 0;
+    }
     const int nsteps = KV * ((Ci4 * 4) / BK);
 #else
     const int nsteps = (K4 * 4) / BK;

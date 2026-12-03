@@ -36,11 +36,12 @@ public:
         return (size_t)mKV * mCi * mCo == mWeight.size();
     }
     virtual ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
-        auto x = inputs[0], nbr = inputs[1], y = outputs[0];
+        auto x = inputs[0], y = outputs[0];
+        auto nbr = inputs.size() > 1 ? inputs[1] : nullptr;   /* none: row m reads row m */
         const int d = x->dimensions();
-        const int nin = x->length(d - 2), M = nbr->length(1);
-        if (nbr->length(0) != mKV) {
-            MNN_ERROR("SparseConv3D: %d neighbour lists, the weights have %d\n", nbr->length(0), mKV);
+        const int nin = x->length(d - 2), M = nbr ? nbr->length(1) : nin;
+        if ((nbr ? nbr->length(0) : 1) != mKV) {
+            MNN_ERROR("SparseConv3D: %d neighbour lists, the weights have %d\n", nbr ? nbr->length(0) : 1, mKV);
             return INPUT_DATA_ERROR;
         }
         int B = 1;
@@ -48,7 +49,7 @@ public:
             B *= x->length(i);
         }
         const float* xp = x->host<float>();
-        const int* np = nbr->host<int>();
+        const int* np = nbr ? nbr->host<int>() : nullptr;
         float* yp = y->host<float>();
         const int rows = B * M, ci = mCi, co = mCo, kv = mKV;
         const float* w = mWeight.data();
@@ -60,7 +61,7 @@ public:
                 float* __restrict out = yp + (size_t)r * co;
                 ::memcpy(out, bias, co * sizeof(float));
                 for (int k = 0; k < kv; ++k) {
-                    const int s = np[(size_t)k * M + m];
+                    const int s = np ? np[(size_t)k * M + m] : m;
                     if (s < 0 || s >= nin) {
                         continue;
                     }

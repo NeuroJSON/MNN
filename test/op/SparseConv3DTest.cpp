@@ -21,17 +21,22 @@ using namespace MNN::Express;
 class SparseConv3DTest : public MNNTestCase {
 public:
     virtual ~SparseConv3DTest() = default;
+    /* M == 0: no table, a linear layer (KV 1, row m reads row m) */
     static bool check(int B, int Nin, int M, int Ci, int Co) {
-        const int KV = 27;
+        const bool linear = M == 0;
+        const int KV = linear ? 1 : 27;
+        if (linear) {
+            M = Nin;
+        }
         auto rnd = [](float s) { return ((rand() % 2001) / 1000.0f - 1.0f) * s; };
         std::vector<float> x((size_t)B * Nin * Ci), w((size_t)KV * Ci * Co), bias(Co);
         for (auto& v : x) v = rnd(1.0f);
         for (auto& v : w) v = rnd(0.2f);
         for (auto& v : bias) v = rnd(1.0f);
         std::vector<int> nbr((size_t)KV * M);
-        for (auto& v : nbr) {
+        for (size_t i = 0; i < nbr.size(); ++i) {
             const int r = rand() % 10;
-            v = r == 0 ? -1 : r == 1 ? Nin : rand() % Nin;
+            nbr[i] = linear ? (int)i : r == 0 ? -1 : r == 1 ? Nin : rand() % Nin;
         }
         std::unique_ptr<MNN::OpT> op(new MNN::OpT);
         op->type = MNN::OpType_SparseConv3D;
@@ -41,14 +46,15 @@ public:
         p->common.reset(new MNN::Convolution3DCommonT);
         p->common->inputCount = Ci;
         p->common->outputCount = Co;
-        p->common->kernels = {3, 3, 3};
+        p->common->kernels = linear ? std::vector<int>{1, 1, 1} : std::vector<int>{3, 3, 3};
         p->weight = w;
         p->bias = bias;
         auto X = _Input({B, Nin, Ci}, NCHW, halide_type_of<float>());
         auto N = _Input({KV, M}, NCHW, halide_type_of<int>());
         ::memcpy(X->writeMap<float>(), x.data(), x.size() * 4);
         ::memcpy(N->writeMap<int>(), nbr.data(), nbr.size() * 4);
-        auto Y = Variable::create(Expr::create(op.get(), {X, N}));
+        auto Y = linear ? Variable::create(Expr::create(op.get(), {X}))
+                        : Variable::create(Expr::create(op.get(), {X, N}));
         auto info = Y->getInfo();
         if (nullptr == info || info->dim != std::vector<int>({B, M, Co})) {
             MNN_ERROR("SparseConv3D: wrong output shape\n");
@@ -101,6 +107,8 @@ public:
             {2, 200, 130, 96, 96},   /* BN 32, a batch */
             {1, 100, 77, 8, 20},     /* the fp32 kernel: Ci, Co not multiples of 32 */
             {3, 64, 64, 64, 128},    /* the subdivided rows: as many outputs as inputs */
+            {3, 300, 0, 64, 128},    /* no table: a linear layer, tensor cores */
+            {1, 77, 0, 12, 20},      /* no table, the fp32 kernel */
         };
         for (auto& c : cases) {
             if (!check(c[0], c[1], c[2], c[3], c[4])) {

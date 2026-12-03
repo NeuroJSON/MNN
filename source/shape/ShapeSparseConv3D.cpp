@@ -7,7 +7,8 @@
 //            the KV kernel offsets of each output row; out of [0, Nin) = absent)
 //    output  [..., M, Co] = bias + sum_k x[..., nbr[k, m], :] W[k]
 //  The parameter is a Convolution3D: common inputCount Ci, outputCount Co,
-//  kernels (KV = their product), weight [KV][Ci][Co], bias [Co].
+//  kernels (KV = their product), weight [KV][Ci][Co], bias [Co]. Without nbr (KV = 1)
+//  row m reads row m: a linear layer on row-major rows (no NC4HW4 conversions).
 //
 
 #include "shape/SizeComputer.hpp"
@@ -19,13 +20,15 @@ class SparseConv3DSizeComputer : public SizeComputer {
 public:
     virtual bool onComputeSize(const MNN::Op* op, const std::vector<Tensor*>& inputs,
                                const std::vector<Tensor*>& outputs) const override {
-        if (inputs.size() != 2 || outputs.size() != 1 || op->main_type() != OpParameter_Convolution3D) {
+        if (inputs.size() < 1 || inputs.size() > 2 || outputs.size() != 1 ||
+            op->main_type() != OpParameter_Convolution3D) {
             return false;
         }
         auto param = op->main_as_Convolution3D();
-        auto x = inputs[0], nbr = inputs[1];
+        auto x = inputs[0];
+        auto nbr = inputs.size() > 1 ? inputs[1] : nullptr;
         const int d = x->dimensions();
-        if (d < 2 || nbr->dimensions() != 2 || nullptr == param->common()) {
+        if (d < 2 || (nbr && nbr->dimensions() != 2) || nullptr == param->common()) {
             return false;
         }
         const int ci = param->common()->inputCount(), co = param->common()->outputCount();
@@ -39,7 +42,7 @@ public:
         for (int i = 0; i < d - 2; ++i) {
             ob.dim[i].extent = x->length(i);
         }
-        ob.dim[d - 2].extent = nbr->length(1);
+        ob.dim[d - 2].extent = nbr ? nbr->length(1) : x->length(d - 2);
         ob.dim[d - 1].extent = co;
         TensorUtils::getDescribe(outputs[0])->dimensionFormat = TensorUtils::getDescribe(x)->dimensionFormat;
         return true;
@@ -47,7 +50,7 @@ public:
     virtual float onComputeFlops(const MNN::Op* op, const std::vector<Tensor*>& inputs,
                                  const std::vector<Tensor*>& outputs) const override {
         auto c = op->main_as_Convolution3D()->common();
-        return (float)outputs[0]->elementSize() * inputs[1]->length(0) * c->inputCount() / 1024.0f / 1024.0f;
+        return (float)outputs[0]->elementSize() * (inputs.size() > 1 ? inputs[1]->length(0) : 1) * c->inputCount() / 1024.0f / 1024.0f;
     }
 };
 

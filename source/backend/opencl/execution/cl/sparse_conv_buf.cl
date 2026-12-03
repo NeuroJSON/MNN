@@ -5,8 +5,8 @@
  *
  *     out[b][m][o] = bias[o] + sum_k sum_c in[b][nbr[k][m]][c] * w[k][c][o]
  *
- * nbr [KV][MB] int32; a neighbour out of [0, Nin) is absent. Global size
- * (ceil(Co / 4), B * MB).
+ * nbr [KV][MB] int32; a neighbour out of [0, Nin) is absent (-DNO_NBR: row m reads
+ * row m). Global size (ceil(Co / 4), B * MB).
  */
 #ifdef MNN_SUPPORT_FP16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
@@ -35,7 +35,11 @@ __kernel void sparse_conv(__global const FLOAT* restrict input,
         acc[j] = j < n ? bias[o + j] : 0.0f;
     }
     for (int k = 0; k < KV; ++k) {
+#ifdef NO_NBR
+        const int r = m;
+#else
         const int r = nbr[(size_t)k * MB + m];
+#endif
         if (r < 0 || r >= Nin) {
             continue;
         }
