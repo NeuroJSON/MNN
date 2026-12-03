@@ -169,8 +169,22 @@ void ConvBufExecution::_generateFilterConvertRegion(Tensor* virtualFilter, Tenso
 
 // dst [ci][ldo] = src [co][ci] as T, the rest of dst (bytes in all) zero
 template <typename T>
-static void transposeWeight1x1(void* dst, size_t bytes, const float* src, int co, int ci, int ldo) {
-    std::vector<T> tmp(bytes / sizeof(T), T(0));
+static void transposeWeight1x1(std::vector<T>& tmp, size_t bytes, const float* src, int co, int ci, int ldo) {
+    /* the buffer reused from one convolution to the next (a fresh, zeroed 1.9 GB in all for
+       a 1.2 B model cost its page faults): only the padding zeroed here */
+    const size_t n = bytes / sizeof(T);
+    if (tmp.size() < n) {
+        tmp.resize(n);
+    }
+    const size_t rowsAll = n / (size_t)ldo;
+    for (size_t i = 0; i < rowsAll; ++i) {
+        T* d = tmp.data() + i * ldo;
+        if ((int)i < ci) {
+            std::fill(d + co, d + ldo, T(0));
+        } else {
+            std::fill(d, d + ldo, T(0));
+        }
+    }
     const int TILE = 64;
     int nt = (int)std::min<unsigned>(16, std::max(1u, std::thread::hardware_concurrency()));
     int rows = (ci + TILE - 1) / TILE;
@@ -203,7 +217,6 @@ static void transposeWeight1x1(void* dst, size_t bytes, const float* src, int co
             x.join();
         }
     }
-    ::memcpy(dst, tmp.data(), bytes);
 }
 
 ConvBufExecution::ConvBufExecution(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs, const MNN::Op *op, Backend *backend, bool isExtra)
@@ -342,25 +355,31 @@ ConvBufExecution::ConvBufExecution(const std::vector<Tensor *> &inputs, const st
                 buffer_size *= sizeof(float);
             }
             cl::Buffer &filterBuffer = openCLBuffer(mResource->mFilter.get());
+            // [Co, Ci] -> [Ci, Co] ( [K, N] ), transposed in tiles on several threads into host
+            // memory and written in one go: element by element into a mapped buffer (its
+            // stride N) this took ~14 ns a weight, and the blocking CL_MAP_WRITE also read the
+            // buffer back first (9 of a 1.2 B model's 16 s session creation on an RTX 4090)
             cl_int error;
-            auto ptrCL = mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
-                                                                                             filterBuffer, true, CL_MAP_WRITE, 0, buffer_size, nullptr, nullptr, &error);
-            if(nullptr != ptrCL && error == CL_SUCCESS){
-                // [Co, Ci] -> [Ci, Co] ( [K, N] ). Transposed (in tiles, on
-                // several threads) into host memory, then copied in one go:
-                // element by element into the mapped buffer, with its stride
-                // of N, this took ~14 ns a weight (17 s for a 1.2 B model).
-                if (mOpenCLBackend->getPrecision() != BackendConfig::Precision_High) {
-                    transposeWeight1x1<half_float::half>(ptrCL, buffer_size, mFilterDataPtr, mResource->mOutputChannel,
-                                                         mResource->mInputChannel, ROUND_UP(mResource->mOutputChannel, mResource->mAlignN));
-                } else {
-                    transposeWeight1x1<float>(ptrCL, buffer_size, mFilterDataPtr, mResource->mOutputChannel,
-                                              mResource->mInputChannel, ROUND_UP(mResource->mOutputChannel, mResource->mAlignN));
+            if (mOpenCLBackend->getPrecision() != BackendConfig::Precision_High) {
+                static thread_local std::vector<half_float::half> tmp;
+                transposeWeight1x1<half_float::half>(tmp, buffer_size, mFilterDataPtr, mResource->mOutputChannel,
+                                                     mResource->mInputChannel, ROUND_UP(mResource->mOutputChannel, mResource->mAlignN));
+                error = mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueWriteBuffer(filterBuffer, CL_TRUE, 0, buffer_size, tmp.data());
+                if (tmp.size() > ((size_t)1 << 26)) {   /* not a huge one kept for the process */
+                    std::vector<half_float::half>().swap(tmp);
                 }
-            }else{
-                MNN_ERROR("Map error filterPtrCL == nullptr \n");
+            } else {
+                static thread_local std::vector<float> tmp;
+                transposeWeight1x1<float>(tmp, buffer_size, mFilterDataPtr, mResource->mOutputChannel,
+                                          mResource->mInputChannel, ROUND_UP(mResource->mOutputChannel, mResource->mAlignN));
+                error = mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueWriteBuffer(filterBuffer, CL_TRUE, 0, buffer_size, tmp.data());
+                if (tmp.size() > ((size_t)1 << 26)) {   /* not a huge one kept for the process */
+                    std::vector<float>().swap(tmp);
+                }
             }
-            mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(filterBuffer, ptrCL);
+            if (error != CL_SUCCESS) {
+                MNN_ERROR("ConvBufExecution: cannot write the weights (%d)\n", error);
+            }
         }
 
     } else {
