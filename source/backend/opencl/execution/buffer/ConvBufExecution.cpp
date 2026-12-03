@@ -269,8 +269,8 @@ ConvBufExecution::ConvBufExecution(const std::vector<Tensor *> &inputs, const st
          * capability only there), fp32 buffers, a session that opted in and allows reduced
          * precision (useTensorCores: the operands are rounded to fp16, the sums fp32),
          * Cin % 32 == 0, Cout % 64 == 0, no PReLU. MNN_CONV1X1_TC=0|1 overrides the opt-in,
-         * MNN_CONV1X1_TC_BN=64|128 forces the N tile. The fp32 weights stay for the inputs
-         * too small for it (onResize). */
+         * MNN_CONV1X1_TC_BN=64|128 forces the N tile. The fp32 weights stay (the multi-input
+         * case in onResize). */
         const int nvsm = mOpenCLBackend->getOpenCLRuntime()->getNvComputeCapability();
         const int ci = mResource->mInputChannel, co = mResource->mOutputChannel;
         if (isConv1x1 && nvsm >= 70 && mOpenCLBackend->getPrecision() == BackendConfig::Precision_High &&
@@ -328,7 +328,9 @@ ConvBufExecution::ConvBufExecution(const std::vector<Tensor *> &inputs, const st
             }
         }
     }
-    if (mResource->mConv1x1Opt) {
+    if (mResource->mTcBN > 0) {
+        /* the fp16 tiles are all onResize uses: no fp32 copy on the GPU */
+    } else if (mResource->mConv1x1Opt) {
         int buffer_size = ROUND_UP(mResource->mOutputChannel, mResource->mAlignN) * ROUND_UP(mResource->mInputChannel, mResource->mAlignK);
         mResource->mFilter.reset(Tensor::createDevice<float>({buffer_size}));
         OPENCL_CHECK_ALLOC_CTOR(mOpenCLBackend->onAcquireBuffer(mResource->mFilter.get(), Backend::STATIC));
@@ -473,7 +475,8 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor *> &inputs, const 
     // printf("nchw %d %d %d %d, cohw %d %d %d, khw %d %d  gemm:%d \n", inputs[0]->batch(), inputs[0]->channel(), inputs[0]->height(), inputs[0]->width(), outputs[0]->channel(), outputs[0]->height(), outputs[0]->width(), mResource->mKernelWidth, mResource->mKernelHeight, mResource->mConvGemmOptLevel);
 
     /* tensor cores: one kernel, straight from the NC4HW4 input to the output */
-    if (mResource->mTcBN > 0 && inputs.size() == 1 && batch * height * width >= 64) {
+    /* any row count: even one row (a GEMV) is faster reading the fp16 weights */
+    if (mResource->mTcBN > 0 && inputs.size() == 1) {
         const int M = batch * height * width, BN = mResource->mTcBN, BM = 128, NT = 256;
         auto runtime = mOpenCLBackend->getOpenCLRuntime();
         std::set<std::string> options = {"-DMNN_NV_SM=" + std::to_string(runtime->getNvComputeCapability()),
@@ -500,6 +503,7 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor *> &inputs, const 
             mOpenCLBackend->endRecord(mRecording);
             return NO_ERROR;
         }
+        return NOT_SUPPORT;   /* no fp32 weights to fall back on */
     }
     mTcKernel.reset();
 
