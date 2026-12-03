@@ -451,7 +451,7 @@ const std::map<std::string, std::string> OpenCLProgramMd5Map =
   { "depthwise_deconv2d", "810f69205dede9b38e4858aad621fa71" },
   { "gemm_int", "41770c2a12943f8fbdbfe259889ddf2d" },
   { "input_transe_buf", "c80482cd531add8582edc242bcbfa947" },
-  { "gemm_tc_buf", "ea5a5089f61b819ca1895b91efb50ce1" },
+  { "gemm_tc_buf", "adac3b7f820cfb40440e97bdbda6f3f6" },
   { "nearest", "e8b2081c5e50ae6d370989f816cda543" },
   { "depthwise_conv2d", "a23dd590e0bdcdd60987e8bab5ed529f" },
   { "unary_buf", "6c8bb10a4ce1c1f590af9090df421a3c" },
