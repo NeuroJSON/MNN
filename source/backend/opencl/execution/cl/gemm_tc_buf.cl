@@ -14,7 +14,7 @@
  *     W16[N/BN][K/BK][BK][BN]
  *
  * Paths (TC_PATH, from the compute capability):
- *   0  sm_70   wmma m16n16k16, the epilogue through local memory (BN <= 64)
+ *   0  sm_70   wmma m16n16k16, the epilogue through local memory (64 columns at a time)
  *   1  sm_75   ldmatrix + mma.sync m16n8k8, registers straight to global
  *   2  sm_80+  ldmatrix + mma.sync m16n8k16, registers straight to global
  * RELU / RELU6 as the other conv kernels. The host requires K % BK == 0,
@@ -47,14 +47,23 @@
 #define BN 128
 #endif
 #define BK 32
+#ifndef NWM
 #define NWM 4
+#endif
+#ifndef NWN
 #define NWN 2
+#endif
 #define NT (32 * NWM * NWN)
 #define FM (BM / 16 / NWM)
 #define FN (BN / 16 / NWN)
 #define LDA (BK + 8)
 #define LDB (BN + 8)
-#define LDC (BN + 4)
+#if TC_PATH == 0 && BN > 64
+#define CW 64                           /* the epilogue's local tile: 64 columns at a time */
+#else
+#define CW BN
+#endif
+#define LDC (CW + 4)
 #define NAV (BM * BK / 4)               /* input float4s a step */
 #define APT (NAV / NT)
 #define NBV (BK * BN / 8)               /* weight uint4s a step */
@@ -101,6 +110,24 @@ static inline void wmma_stc(uint addr, const float* c, int ldm) {
                     "r"(ldm)
                  : "memory");
 }
+
+#ifdef SPARSE
+/* row-major output on Volta: the accumulators start from the bias (a C fragment of a
+   16-row bias tile) and full row tiles go straight from registers to global memory */
+#define DIRECT_C 1
+static inline void wmma_ldc(float* c, uint addr, int ldm) {
+    asm volatile("wmma.load.c.sync.aligned.row.m16n16k16.shared.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8], %9;"
+                 : "=f"(c[0]), "=f"(c[1]), "=f"(c[2]), "=f"(c[3]), "=f"(c[4]), "=f"(c[5]), "=f"(c[6]), "=f"(c[7])
+                 : "r"(addr), "r"(ldm) : "memory");
+}
+
+static inline void wmma_stc_global(__global float* p, const float* c, int ldm) {
+    asm volatile("wmma.store.d.sync.aligned.row.m16n16k16.global.f32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8}, %9;"
+                 :: "l"(p), "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]), "f"(c[4]), "f"(c[5]), "f"(c[6]), "f"(c[7]),
+                    "r"(ldm)
+                 : "memory");
+}
+#endif
 #else
 static inline void ldsm_x4(uint* r, uint addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
@@ -278,6 +305,23 @@ void conv1x1_tc(__global const float4* restrict input,
 #define ACC_N (2 * FN)
 #define ACC_E 4
 #endif
+#ifdef DIRECT_C
+    {
+        /* a 16 x BN tile of this block's bias rows in local memory, then each fragment from it */
+        __local float* bt = (__local float*)smem4;
+        for (int e = tid; e < 16 * BN; e += NT) {
+            bt[(e / BN) * (BN + 4) + e % BN] = bias[nblk * BN + e % BN];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+#pragma unroll
+        for (int i = 0; i < FM; ++i)
+#pragma unroll
+            for (int j = 0; j < FN; ++j) {
+                wmma_ldc(acc[i][j], lds_addr(bt + (wn * FN + j) * 16), BN + 4);
+            }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+#else
 #pragma unroll
     for (int i = 0; i < FM; ++i)
 #pragma unroll
@@ -286,6 +330,7 @@ void conv1x1_tc(__global const float4* restrict input,
             for (int e = 0; e < ACC_E; ++e) {
                 acc[i][j][e] = 0.0f;
             }
+#endif
 
     float4 ra[APT];
     uint4 rb[BPT];
@@ -358,29 +403,64 @@ void conv1x1_tc(__global const float4* restrict input,
     }
 
 #if TC_PATH == 0
-    /* accumulators -> local memory -> float4 stores */
+#ifdef DIRECT_C
+    if (m0 + BM <= M) {
+#pragma unroll
+        for (int i = 0; i < FM; ++i)
+#pragma unroll
+            for (int j = 0; j < FN; ++j) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    acc[i][j][e] = act(acc[i][j][e]);
+                }
+                wmma_stc_global(output + (size_t)(m0 + (wm * FM + i) * 16) * Co + nblk * BN + (wn * FN + j) * 16,
+                                acc[i][j], Co);
+            }
+        return;
+    }
+#endif
+    /* accumulators -> local memory -> float4 stores, CW columns at a time (a warp's FN
+       fragments lie in one CW-wide slice when BN > 64: BN / NWN == 64) */
     __local float* Cs = (__local float*)smem4;
 #pragma unroll
-    for (int i = 0; i < FM; ++i)
-#pragma unroll
-        for (int j = 0; j < FN; ++j) {
-            wmma_stc(lds_addr(Cs + ((wm * FM + i) * 16) * LDC + (wn * FN + j) * 16), acc[i][j], LDC);
+    for (int c0 = 0; c0 < BN; c0 += CW) {
+        if (c0 > 0) {
+            barrier(CLK_LOCAL_MEM_FENCE);           /* the last slice's reads are done */
         }
-    barrier(CLK_LOCAL_MEM_FENCE);
+        if ((wn * FN * 16) / CW == c0 / CW) {
 #pragma unroll
-    for (int i = 0; i < (BM * BN / 4) / NT; ++i) {
-        const int e = tid + i * NT;
-        const int r = e % BM, q = e / BM;
-        const int m = m0 + r;
-        if (m < M) {
-            const int n4 = nblk * (BN / 4) + q;
-            float4 v = vload4(0, Cs + r * LDC + q * 4) + vload4(n4, bias);
-            v = (float4)(act(v.x), act(v.y), act(v.z), act(v.w));
+            for (int i = 0; i < FM; ++i)
+#pragma unroll
+                for (int j = 0; j < FN; ++j) {
+                    wmma_stc(lds_addr(Cs + ((wm * FM + i) * 16) * LDC + (wn * FN + j) * 16 - c0), acc[i][j], LDC);
+                }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+#pragma unroll
+        for (int i = 0; i < (BM * CW / 4) / NT; ++i) {
+            const int e = tid + i * NT;
 #ifdef SPARSE
-            vstore4(v, 0, output + (size_t)m * Co + n4 * 4);
+            /* row-major output: consecutive threads along a row (contiguous stores) */
+            const int r = e / (CW / 4), q = e % (CW / 4);
 #else
-            vstore4(v, (size_t)n4 * M + m, output);
+            /* NC4HW4: consecutive threads down a channel quad (contiguous there) */
+            const int r = e % BM, q = e / BM;
 #endif
+            const int m = m0 + r;
+            if (m < M) {
+                const int n4 = nblk * (BN / 4) + c0 / 4 + q;
+#ifdef DIRECT_C
+                float4 v = vload4(0, Cs + r * LDC + q * 4);     /* the bias is in already */
+#else
+                float4 v = vload4(0, Cs + r * LDC + q * 4) + vload4(n4, bias);
+#endif
+                v = (float4)(act(v.x), act(v.y), act(v.z), act(v.w));
+#ifdef SPARSE
+                vstore4(v, 0, output + (size_t)m * Co + n4 * 4);
+#else
+                vstore4(v, (size_t)n4 * M + m, output);
+#endif
+            }
         }
     }
 #else

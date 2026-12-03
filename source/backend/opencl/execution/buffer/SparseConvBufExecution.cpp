@@ -14,6 +14,7 @@
 
 #include "backend/opencl/execution/image/CommonExecution.hpp"
 #include "backend/opencl/execution/buffer/HalfRne.hpp"
+#include "backend/opencl/execution/buffer/TcGemmLayout.hpp"
 #include "core/ConvolutionCommon.hpp"
 #include "core/Macro.h"
 #include <algorithm>
@@ -46,9 +47,10 @@ public:
             mOpenCLBackend->getPrecision() == BackendConfig::Precision_High &&
             mOpenCLBackend->useTensorCores("MNN_SPARSE_CONV_TC")) {
             /* W16[Co/BN][K/BK][BK][BN], K index k * Ci + c, as conv1x1_tc */
-            int BN = mCo % 64 == 0 ? 64 : 32;
+            /* sm_70: 128 wherever it divides (its own layout, TcGemmLayout.hpp) */
+            int BN = nvsm < 75 ? tcGemmVoltaBN(mCo) : mCo % 64 == 0 ? 64 : 32;
             const char* eb = std::getenv("MNN_SPARSE_CONV_TC_BN");   /* 32 | 64 | 128 */
-            if (eb && (atoi(eb) == 32 || atoi(eb) == 64 || (atoi(eb) == 128 && nvsm >= 75)) && mCo % atoi(eb) == 0) {
+            if (eb && (atoi(eb) == 32 || atoi(eb) == 64 || atoi(eb) == 128) && mCo % atoi(eb) == 0) {
                 BN = atoi(eb);
             }
             const int BK = 32, K = mKV * mCi, ksteps = K / BK;
@@ -108,9 +110,12 @@ public:
         cl_int ret = CL_SUCCESS;
         std::vector<uint32_t> gws, lws;
         if (mTcBN > 0) {
-            const int BM = 128, NT = 256;
-            std::set<std::string> options = {"-DMNN_NV_SM=" + std::to_string(runtime->getNvComputeCapability()),
-                                             "-DBN=" + std::to_string(mTcBN), "-DSPARSE"};
+            const TcGemmLayout lay = tcGemmLayout(runtime->getNvComputeCapability(), mTcBN);
+            const int BM = lay.BM, NT = lay.NT;
+            std::set<std::string> options = lay.options;
+            options.emplace("-DMNN_NV_SM=" + std::to_string(runtime->getNvComputeCapability()));
+            options.emplace("-DBN=" + std::to_string(mTcBN));
+            options.emplace("-DSPARSE");
             if (nullptr == nbr) {
                 options.emplace("-DNO_NBR");
             }

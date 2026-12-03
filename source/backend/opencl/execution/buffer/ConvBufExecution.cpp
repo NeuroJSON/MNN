@@ -16,6 +16,7 @@
 #include "RasterBufExecution.hpp"
 #include "ConvBufLowMemoryExecution.hpp"
 #include "HalfRne.hpp"
+#include "TcGemmLayout.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <thread>
@@ -290,8 +291,9 @@ ConvBufExecution::ConvBufExecution(const std::vector<Tensor *> &inputs, const st
             mOpenCLBackend->useTensorCores("MNN_CONV1X1_TC") && !mResource->mPrelu && ci % 32 == 0 &&
             co % 64 == 0 && weightSize >= ci * co) {
             const char* eb = std::getenv("MNN_CONV1X1_TC_BN");
-            int BN = (nvsm >= 75 && co % 128 == 0 && co >= 2048) ? 128 : 64;
-            if (eb && (atoi(eb) == 64 || (atoi(eb) == 128 && nvsm >= 75 && co % 128 == 0))) {
+            /* sm_70: 128 wherever it divides (its own layout, TcGemmLayout.hpp) */
+            int BN = nvsm < 75 ? tcGemmVoltaBN(co) : (co % 128 == 0 && co >= 2048) ? 128 : 64;
+            if (eb && (atoi(eb) == 64 || (atoi(eb) == 128 && co % 128 == 0))) {
                 BN = atoi(eb);
             }
             const int BK = 32, ksteps = ci / BK;
@@ -496,10 +498,12 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor *> &inputs, const 
     /* tensor cores: one kernel, straight from the NC4HW4 input to the output */
     /* any row count: even one row (a GEMV) is faster reading the fp16 weights */
     if (mResource->mTcBN > 0 && inputs.size() == 1) {
-        const int M = batch * height * width, BN = mResource->mTcBN, BM = 128, NT = 256;
         auto runtime = mOpenCLBackend->getOpenCLRuntime();
-        std::set<std::string> options = {"-DMNN_NV_SM=" + std::to_string(runtime->getNvComputeCapability()),
-                                         "-DBN=" + std::to_string(BN)};
+        const TcGemmLayout lay = tcGemmLayout(runtime->getNvComputeCapability(), mResource->mTcBN);
+        const int M = batch * height * width, BN = mResource->mTcBN, BM = lay.BM, NT = lay.NT;
+        std::set<std::string> options = lay.options;
+        options.emplace("-DMNN_NV_SM=" + std::to_string(runtime->getNvComputeCapability()));
+        options.emplace("-DBN=" + std::to_string(BN));
         if (mResource->mRelu) {
             options.emplace("-DRELU");
         } else if (mResource->mRelu6) {
