@@ -118,6 +118,9 @@ extern const char* layernorm_buf;
 #endif
 extern const char* interp;
 #ifndef MNN_OPENCL_BUFFER_CLOSED
+extern const char* sparse_conv_buf;
+#endif
+#ifndef MNN_OPENCL_BUFFER_CLOSED
 extern const char* gemv_conv1x1_buf;
 #endif
 #ifndef MNN_OPENCL_BUFFER_CLOSED
@@ -306,6 +309,9 @@ const std::map<std::string, const char*> OpenCLProgramMap =
 #endif
   { "interp", interp },
 #ifndef MNN_OPENCL_BUFFER_CLOSED
+  { "sparse_conv_buf", sparse_conv_buf },
+#endif
+#ifndef MNN_OPENCL_BUFFER_CLOSED
   { "gemv_conv1x1_buf", gemv_conv1x1_buf },
 #endif
 #ifndef MNN_OPENCL_BUFFER_CLOSED
@@ -429,6 +435,7 @@ const std::map<std::string, std::string> OpenCLProgramMd5Map =
   { "unary_subgroup_buf", "31e3768f899da6da45084f617b13c282" },
   { "layernorm_buf", "23b857d44ef5e46a4f08c0c2e7830d26" },
   { "interp", "e549db5550b01a0bf984151d306cab9a" },
+  { "sparse_conv_buf", "885a39988529dc265f63ffbc3f8d7303" },
   { "gemv_conv1x1_buf", "c345830afdfa6154633950e4a7f9e60e" },
   { "self_attention_buf", "653a99a0693d9173084de43e577f9cfd" },
   { "gemm_conv1x1_buf", "5f8fd2f6e8278a2e003825a001b733ac" },
@@ -444,7 +451,7 @@ const std::map<std::string, std::string> OpenCLProgramMd5Map =
   { "depthwise_deconv2d", "810f69205dede9b38e4858aad621fa71" },
   { "gemm_int", "41770c2a12943f8fbdbfe259889ddf2d" },
   { "input_transe_buf", "c80482cd531add8582edc242bcbfa947" },
-  { "gemm_tc_buf", "cb50e654748dcccdda24eb627a784a02" },
+  { "gemm_tc_buf", "cbdc1785902afdd549f4a5e9112f69ca" },
   { "nearest", "e8b2081c5e50ae6d370989f816cda543" },
   { "depthwise_conv2d", "a23dd590e0bdcdd60987e8bab5ed529f" },
   { "unary_buf", "6c8bb10a4ce1c1f590af9090df421a3c" },

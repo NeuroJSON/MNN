@@ -21,6 +21,12 @@
  * N % BN == 0.
  *
  * Global size (ceil(M/BM) * NT, N/BN), local size (NT, 1).
+ *
+ * With -DSPARSE the kernel is sparse_conv_tc instead, SparseConv3D's gather GEMM:
+ * row-major fp32 input [B][Nin][Ci] and output [B][MB][Co] (M = B * MB rows), and
+ * K = KV * Ci, step s reading input row nbr[k][m] (k = s / (Ci / BK); absent when out
+ * of [0, Nin): zeros) of the same batch item: the neighbours' rows gathered into the
+ * A tiles, nothing materialised. The host requires Ci % BK == 0, Co % BN == 0.
  */
 #ifdef MNN_NV_SM
 
@@ -138,6 +144,27 @@ static inline void load_a(const int s, float4* ra, __global const float4* restri
     }
 }
 
+#ifdef SPARSE
+/* the input quads of step s: input row nbr[k][mm] of batch item base / Nin */
+static inline void load_a_sparse(const int s, float4* ra, __global const float4* restrict input,
+                                 __global const int* restrict nbr, const int m, const int M, const int MB,
+                                 const int mm, const int base, const int Nin, const int Ci4) {
+    const int spo = (Ci4 * 4) / BK;
+    const int k = s / spo;
+    const int qb = (s - k * spo) * (BK / 4);
+    const int r = m < M ? nbr[(size_t)k * MB + mm] : -1;
+    const bool ok = r >= 0 && r < Nin;
+    __global const float4* row = input + (size_t)(base + (ok ? r : 0)) * Ci4 + qb;
+#pragma unroll
+    for (int i = 0; i < APT; ++i) {
+        ra[i] = ok ? row[A_QUAD(get_local_id(0) + i * NT)] : (float4)(0.0f);
+    }
+}
+#define LOAD_A(s) load_a_sparse((s), ra, input, nbr, am, M, MB, amm, abase, Nin, Ci4)
+#else
+#define LOAD_A(s) load_a((s), ra, input, am, M)
+#endif
+
 static inline void store_a(const float4* ra, __local ushort* as) {
 #pragma unroll
     for (int i = 0; i < APT; ++i) {
@@ -177,12 +204,26 @@ static inline float act(float v) {
 }
 
 __kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
+#ifdef SPARSE
+void sparse_conv_tc(__global const float4* restrict input,
+                    __global const int* restrict nbr,
+                    __global const uint4* restrict weight16,
+                    __global const float* restrict bias,
+                    __global float* restrict output,
+                    __private const int M,
+                    __private const int MB,
+                    __private const int Nin,
+                    __private const int Ci4,
+                    __private const int KV,
+                    __private const int Co) {
+#else
 void conv1x1_tc(__global const float4* restrict input,
                 __global const uint4* restrict weight16,
                 __global const float* restrict bias,
                 __global float* restrict output,
                 __private const int M,
                 __private const int K4) {
+#endif
     __local uint4 smem4[(SMEM + 15) / 16] __attribute__((aligned(32)));
     __local ushort* As = (__local ushort*)smem4;     /* As[2][BM][LDA] */
     __local ushort* Bs = As + 2 * A_TILE;            /* Bs[2][BK][LDB] */
@@ -198,7 +239,13 @@ void conv1x1_tc(__global const float4* restrict input,
     /* this thread's input row (the same for all its quads: NT is a multiple of BM) */
     const int am = m0 + A_ROW(tid);
 
+#ifdef SPARSE
+    const int amm = am % MB;
+    const int abase = (am / MB) * Nin;
+    const int nsteps = KV * ((Ci4 * 4) / BK);
+#else
     const int nsteps = (K4 * 4) / BK;
+#endif
     __global const uint4* wblk = weight16 + (size_t)nblk * nsteps * NBV;
 
 #if TC_PATH == 0
@@ -221,7 +268,7 @@ void conv1x1_tc(__global const float4* restrict input,
 
     float4 ra[APT];
     uint4 rb[BPT];
-    load_a(0, ra, input, am, M);
+    LOAD_A(0);
     load_b(wblk, rb, tid);
     store_b(rb, Bs, tid);
     store_a(ra, As);
@@ -234,7 +281,7 @@ void conv1x1_tc(__global const float4* restrict input,
         __local ushort* bs = Bs + cur * B_TILE;
         if (more) {
             load_b(wblk + (size_t)(s + 1) * NBV, rb, tid);
-            load_a(s + 1, ra, input, am, M);
+            LOAD_A(s + 1);
         }
 #pragma unroll
         for (int kk = 0; kk < BK / 16; ++kk) {
@@ -308,7 +355,11 @@ void conv1x1_tc(__global const float4* restrict input,
             const int n4 = nblk * (BN / 4) + q;
             float4 v = vload4(0, Cs + r * LDC + q * 4) + vload4(n4, bias);
             v = (float4)(act(v.x), act(v.y), act(v.z), act(v.w));
+#ifdef SPARSE
+            vstore4(v, 0, output + (size_t)m * Co + n4 * 4);
+#else
             vstore4(v, (size_t)n4 * M + m, output);
+#endif
         }
     }
 #else
@@ -325,7 +376,11 @@ void conv1x1_tc(__global const float4* restrict input,
                     const int n = nblk * BN + (wn * ACC_N + j) * 8 + (lane & 3) * 2;
                     const float2 bv = vload2(0, bias + n);
                     const float2 v = (float2)(act(acc[i][j][2 * h] + bv.x), act(acc[i][j][2 * h + 1] + bv.y));
+#ifdef SPARSE
+                    vstore2(v, 0, output + (size_t)m * Co + n);
+#else
                     vstore2(v, 0, output + ((size_t)(n >> 2) * M + m) * 4 + (n & 3));
+#endif
                 }
             }
         }
