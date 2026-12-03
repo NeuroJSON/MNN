@@ -11,6 +11,8 @@
 #include "backend/cpu/compute/CommonOptFunction.h"
 #include "backend/cpu/CPUBackend.hpp"
 #include "half.hpp"
+#include <algorithm>
+#include <thread>
 #include "core/OpCommonUtils.hpp"
 #include "MNNFileUtils.h"
 
@@ -700,9 +702,6 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
             return result;
         }
         weightLength = buffer_size / sizeof(half_float::half);
-        std::vector<int8_t> tempHalfWeight(buffer_size);
-        ::memcpy(tempHalfWeight.data(), buffer_ptr, buffer_size);
-        auto halfWeight = reinterpret_cast<half_float::half *>(tempHalfWeight.data());
         if(weightPtr != nullptr) {
             result->weightFloat.set((float *)weightPtr, false);
         } else {
@@ -712,8 +711,35 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
             MNN_PRINT("Alloc memory error for extract fp16 back to float\n");
             return nullptr;
         }
-        std::transform(halfWeight, halfWeight + weightLength, result->weightFloat.get(),
-                       [](half_float::half h) { return float(h); });
+        /* straight from the (possibly unaligned) buffer; a large weight split over threads */
+        const uint8_t* halfSrc = reinterpret_cast<const uint8_t*>(buffer_ptr);
+        float* floatDst = result->weightFloat.get();
+        auto decode = [halfSrc, floatDst](size_t b, size_t e) {
+            for (size_t i = b; i < e; ++i) {
+                uint16_t v;
+                ::memcpy(&v, halfSrc + 2 * i, 2);
+                floatDst[i] = half_float::detail::half2float<float>(v);
+            }
+        };
+        const size_t n = weightLength;
+        int nt = 1;
+#ifndef __EMSCRIPTEN__
+        if (n >= ((size_t)1 << 22)) {
+            nt = std::max(1, std::min(16, (int)std::thread::hardware_concurrency()));
+        }
+#endif
+        if (nt == 1) {
+            decode(0, n);
+        } else {
+            std::vector<std::thread> th;
+            const size_t chunk = (n + nt - 1) / nt;
+            for (int t = 0; t < nt; ++t) {
+                th.emplace_back(decode, std::min(n, t * chunk), std::min(n, (t + 1) * chunk));
+            }
+            for (auto& x : th) {
+                x.join();
+            }
+        }
         return result;
     }
 
