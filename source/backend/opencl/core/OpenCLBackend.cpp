@@ -147,6 +147,23 @@ int CLRuntime::onGetRuntimeStatus(RuntimeStatus statusEnum) const {
             return mOpenCLRuntime->isDeviceSupportedLowPower();
             break;
         }
+        case STATUS_NATIVE_CONV3D: {
+#ifdef MNN_OPENCL_BUFFER_CLOSED
+            return 0;
+#else
+            /* Conv3DBufExecution: buffer memory only (setGpuMode: AUTO is buffer only on
+               Mali and Intel) */
+            const int mode = mInfo.gpuMode;
+            if (mode & MNN_GPU_MEMORY_BUFFER) {
+                return 1;
+            }
+            if (mode & MNN_GPU_MEMORY_IMAGE) {
+                return 0;
+            }
+            const auto gpu = mOpenCLRuntime->getGpuType();
+            return (gpu == MALI || gpu == INTEL) ? 1 : 0;
+#endif
+        }
         default: {
             MNN_ERROR("unsupported interface");
             break;

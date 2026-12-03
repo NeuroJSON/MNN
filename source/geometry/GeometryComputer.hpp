@@ -46,6 +46,8 @@ public:
         }
         std::shared_ptr<BufferStorage> mRasterOp;
         bool mNeedRelease = true;
+        /* the runtime runs Convolution3D itself (Runtime STATUS_NATIVE_CONV3D) */
+        bool mNativeConv3D = false;
     private:
         void getRasterCacheCreate(Tensor* src, CommandBuffer& cmd);
         std::map<const Op*, std::vector<std::shared_ptr<Tensor>>> mConstTensors;

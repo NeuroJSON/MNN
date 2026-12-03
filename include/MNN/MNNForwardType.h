@@ -119,6 +119,11 @@ struct BackendConfig {
          */
         STATUS_SUPPORT_POWER_LOW,
         /**
+         * get status whether this runtime runs Convolution3D itself, so the geometry keeps
+         * it whole (OpenCL in buffer memory)
+         */
+        STATUS_NATIVE_CONV3D,
+        /**
          * emum total number
          */
         STATUS_COUNT

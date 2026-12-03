@@ -17,11 +17,13 @@ namespace MNN {
 #ifdef MNN_SUPPORT_DEPRECATED_OPV2
 class GeometryConv3D : public GeometryComputer {
 public:
-    /* OpenCL (buffer memory) has a native Conv3D (Conv3DBufExecution: an implicit GEMM, 7x
-     * the im2col Raster + MatMul below on an RTX 4090), so there the op stays whole unless
-     * MNN_GEOM_CONV3D=1; in image memory it then runs on the CPU */
-    static bool native(const Op* op, const Context& context) {
-        if (op->type() != OpType_Convolution3D || context.forwardType() != MNN_FORWARD_OPENCL) {
+    /* OpenCL in buffer memory has a native Conv3D (Conv3DBufExecution: an implicit GEMM, 7x
+     * the im2col Raster + MatMul below on an RTX 4090; the runtime says so:
+     * STATUS_NATIVE_CONV3D), so there a batch of one stays whole (the kernels compute only
+     * the first item: op/convolution/conv3d failed every batch of 2) unless MNN_GEOM_CONV3D=1 */
+    static bool native(const Op* op, const std::vector<Tensor*>& inputs, const Context& context) {
+        if (op->type() != OpType_Convolution3D || !context.mNativeConv3D || inputs.empty() ||
+            inputs[0]->length(0) != 1) {
             return false;
         }
         const char* e = std::getenv("MNN_GEOM_CONV3D");
@@ -29,14 +31,14 @@ public:
     }
     virtual bool onRecompute(const Op* op, const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                              Context& context, CommandBuffer& res) const override {
-        if (!native(op, context)) {
+        if (!native(op, inputs, context)) {
             return false;
         }
         auto origin = GeometryComputer::search(op->type(), Runtime::Compiler_Origin);
         return origin->onRecompute(op, inputs, outputs, context, res);
     }
     virtual bool onCompute(const Op* op, const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs, Context& context, CommandBuffer& res) const override {
-        if (native(op, context)) {
+        if (native(op, inputs, context)) {
             auto origin = GeometryComputer::search(op->type(), Runtime::Compiler_Origin);
             return origin->onCompute(op, inputs, outputs, context, res);
         }
