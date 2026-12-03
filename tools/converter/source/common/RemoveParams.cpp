@@ -143,6 +143,7 @@ void loadExternalParam(std::unique_ptr<MNN::OpT>& op, MNN::FileLoader* fl) {
         case MNN::OpType_Convolution:
         case MNN::OpType_Deconvolution:
         case MNN::OpType_ConvolutionDepthwise:
+        case MNN::OpType_SparseConv3D:
         {
             auto param = op->main.AsConvolution2D();
             if (param->external.size() != 3) {

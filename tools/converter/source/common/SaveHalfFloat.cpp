@@ -10,16 +10,27 @@
 #include "half.hpp"
 #include <math.h>
 
-void CastParamsToHalf(std::unique_ptr<MNN::OpT>& op) {
+/* every value round-trips through half float unchanged (lossless) */
+static bool exactInHalf(const std::vector<float>& v) {
+    for (float w : v) {
+        if (float(half_float::half(w)) != w) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void CastParamsToHalf(std::unique_ptr<MNN::OpT>& op, bool lossless) {
     const auto opType = op->type;
     switch (opType) {
         case MNN::OpType_Convolution:
         case MNN::OpType_ConvolutionDepthwise:
         case MNN::OpType_Deconvolution:
         case MNN::OpType_DeconvolutionDepthwise:
+        case MNN::OpType_SparseConv3D:   /* Convolution2D parameter, read by getConvParameters */
         {
             auto param           = op->main.AsConvolution2D();
-            if (param->quanParameter != nullptr) {
+            if (param->quanParameter != nullptr || (lossless && !exactInHalf(param->weight))) {
                 break;
             }
             const int weightSize = param->weight.size();
@@ -51,7 +62,8 @@ void CastParamsToHalf(std::unique_ptr<MNN::OpT>& op) {
             // fp16 weights in quanParameter (type 3), as for 2D; read back by
             // core/Conv3DWeight.hpp in every Conv3D / ConvTranspose3D executor
             auto param = op->main.AsConvolution3D();
-            if (param == nullptr || param->quanParameter != nullptr || param->weight.empty()) {
+            if (param == nullptr || param->quanParameter != nullptr || param->weight.empty() ||
+                (lossless && !exactInHalf(param->weight))) {
                 break;
             }
             const size_t weightSize = param->weight.size();
@@ -70,7 +82,7 @@ void CastParamsToHalf(std::unique_ptr<MNN::OpT>& op) {
         }
         case MNN::OpType_Const: {
             auto blob = op->main.AsBlob();
-            if (blob->dataType == MNN::DataType_DT_FLOAT) {
+            if (blob->dataType == MNN::DataType_DT_FLOAT && !(lossless && !exactInHalf(blob->float32s))) {
                 blob->dataType = MNN::DataType_DT_HALF;
                 blob->uint8s.resize(sizeof(half_float::half) * blob->float32s.size());
                 auto size = blob->float32s.size();

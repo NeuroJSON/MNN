@@ -35,7 +35,7 @@ struct PostTreatContext {
 void converToStaticModel(const MNN::Net* net, std::map<std::string,std::vector<int>>& inputConfig, std::string mnnFile);
 void RemoveAndStoreParam(std::unique_ptr<MNN::OpT>& op, std::ofstream* fs, int64_t& offset);
 void loadExternalParam(std::unique_ptr<MNN::OpT>& op, MNN::FileLoader* fl);
-void CastParamsToHalf(std::unique_ptr<MNN::OpT>& op);
+void CastParamsToHalf(std::unique_ptr<MNN::OpT>& op, bool lossless = false);
 void AlignDenormalizedValue(std::unique_ptr<MNN::OpT>& op);
 void AddSparseInfo(std::unique_ptr<MNN::OpT>& op, MNN::Compression::Pipeline proto);
 void fullQuantAndCoding(std::unique_ptr<MNN::NetT>& netT, MNN::Compression::Pipeline proto);

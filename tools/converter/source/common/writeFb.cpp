@@ -33,7 +33,7 @@ static void _postTreatOp(std::unique_ptr<OpT>& op, FileLoader* fl, const PostTre
         AlignDenormalizedValue(op);
     }
     if (config.saveHalfFloat) {
-        CastParamsToHalf(op);
+        CastParamsToHalf(op, config.saveHalfFloatLossless);
     }
     if (config.detectSparseSpeedUp) {
         AddSparseInfo(op, context.proto);

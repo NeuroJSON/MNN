@@ -38,6 +38,8 @@ public:
     // model source
     MODEL_SOURCE model;
     bool saveHalfFloat;
+    // with saveHalfFloat: only tensors whose every value is exact in half float
+    bool saveHalfFloatLossless = false;
     bool forTraining = false;
     int weightQuantBits = 0;// If weightQuantBits > 0, it means the bit
     bool weightQuantAsymmetric = true;

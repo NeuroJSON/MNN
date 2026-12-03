@@ -164,6 +164,8 @@ bool Cli::initializeMNNConvertArgs(modelConfig &modelPath, int argc, char **argv
                                                       cxxopts::value<std::string>())("MNNModel", "MNN model, ex: *.mnn",
                                                                                      cxxopts::value<std::string>())(
         "fp16", "save Conv's weight/bias in half_float data type")(
+        "fp16Lossless", "as --fp16, but only the weights and float constants whose every value is exact in "
+        "half_float (e.g. fp16 checkpoints exported in float); the others stay float")(
         "benchmarkModel",
         "Do NOT save big size data, such as Conv's weight,BN's gamma,beta,mean and variance etc. Only used to test the "
         "cost of the model")("bizCode", "MNN Model Flag, ex: MNN",
@@ -357,6 +359,10 @@ bool Cli::initializeMNNConvertArgs(modelConfig &modelPath, int argc, char **argv
     // half float
     if (result.count("fp16")) {
         modelPath.saveHalfFloat = true;
+    }
+    if (result.count("fp16Lossless")) {
+        modelPath.saveHalfFloat = true;
+        modelPath.saveHalfFloatLossless = true;
     }
     if (result.count("weightQuantAsymmetric")) {
         modelPath.weightQuantAsymmetric = result["weightQuantAsymmetric"].as<bool>();
