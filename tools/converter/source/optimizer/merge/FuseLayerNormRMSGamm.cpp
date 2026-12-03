@@ -25,7 +25,34 @@ private:
     VARP epsilon_var_;
 };
 FuseLayerNormRMSGamma::FuseLayerNormRMSGamma() {
-    auto match = [this](EXPRP expr) -> bool {
+    /* a gamma folds only when it varies over the normalized axes alone: a per-head
+     * [heads, dim] weight on an RMS norm over dim is not a LayerNorm gamma */
+    auto gammaFits = [](EXPRP norm, VARP gamma, const MNN::LayerNormT* params) -> bool {
+        auto info = gamma->getInfo();
+        if (nullptr == info) {
+            return false;
+        }
+        int lead = 0;
+        while (lead < (int)info->dim.size() && info->dim[lead] == 1) {
+            ++lead;
+        }
+        const int axes = static_cast<int>(params->axis.size());
+        if ((int)info->dim.size() - lead > axes) {
+            return false;
+        }
+        auto xinfo = norm->inputs().at(0)->getInfo();
+        if (nullptr != xinfo && (int)xinfo->dim.size() >= axes) {
+            int count = 1;
+            for (int i = 0; i < axes; ++i) {
+                count *= xinfo->dim[xinfo->dim.size() - 1 - i];
+            }
+            if (count != info->size) {
+                return false;
+            }
+        }
+        return true;
+    };
+    auto match = [this, gammaFits](EXPRP expr) -> bool {
         if (!expr->get() || !helpers::IsBinaryMul(expr)) {
             return false;
         }
@@ -37,7 +64,7 @@ FuseLayerNormRMSGamma::FuseLayerNormRMSGamma() {
             if (!params->gamma.empty() || !params->beta.empty()) {
                 return false;
             }
-            return true;
+            return gammaFits(mulexpr, expr->inputs().at(0), params);
         }
         if (helpers::IsLayerNorm(conexpr) && helpers::IsConstant(mulexpr)) {
             std::unique_ptr<OpT> op(conexpr->get()->UnPack());
@@ -45,7 +72,7 @@ FuseLayerNormRMSGamma::FuseLayerNormRMSGamma() {
             if (!params->gamma.empty() || !params->beta.empty()) {
                 return false;
             }
-            return true;
+            return gammaFits(conexpr, expr->inputs().at(1), params);
         }
         return false;
     };
@@ -69,13 +96,6 @@ FuseLayerNormRMSGamma::FuseLayerNormRMSGamma() {
         layernorm->useRMSNorm = params->useRMSNorm;
         auto gammaVar = expr->inputs().at(k);
         auto gammasize = gammaVar->getInfo()->size;
-        // if (expr->inputs().at(1 - k)->getInfo() == nullptr) {
-        //     return false;
-        // }
-        // auto reducesize = expr->inputs().at(1 - k)->getInfo()->dim[expr->inputs().at(1 - k)->getInfo()->dim.size() - 1];
-        // if (reducesize != gammasize) {
-        //     return false;
-        // }
         layernorm->gamma.resize(gammasize);
         ::memcpy(layernorm->gamma.data(), gammaVar->readMap<float>(), gammasize * sizeof(float));
         layernorm->beta.resize(gammasize);
