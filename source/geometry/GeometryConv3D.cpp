@@ -17,7 +17,29 @@ namespace MNN {
 #ifdef MNN_SUPPORT_DEPRECATED_OPV2
 class GeometryConv3D : public GeometryComputer {
 public:
+    /* OpenCL (buffer memory) has a native Conv3D (Conv3DBufExecution: an implicit GEMM, 7x
+     * the im2col Raster + MatMul below on an RTX 4090), so there the op stays whole unless
+     * MNN_GEOM_CONV3D=1; in image memory it then runs on the CPU */
+    static bool native(const Op* op, const Context& context) {
+        if (op->type() != OpType_Convolution3D || context.forwardType() != MNN_FORWARD_OPENCL) {
+            return false;
+        }
+        const char* e = std::getenv("MNN_GEOM_CONV3D");
+        return !(e && e[0] == '1');
+    }
+    virtual bool onRecompute(const Op* op, const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                             Context& context, CommandBuffer& res) const override {
+        if (!native(op, context)) {
+            return false;
+        }
+        auto origin = GeometryComputer::search(op->type(), Runtime::Compiler_Origin);
+        return origin->onRecompute(op, inputs, outputs, context, res);
+    }
     virtual bool onCompute(const Op* op, const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs, Context& context, CommandBuffer& res) const override {
+        if (native(op, context)) {
+            auto origin = GeometryComputer::search(op->type(), Runtime::Compiler_Origin);
+            return origin->onCompute(op, inputs, outputs, context, res);
+        }
         auto input      = inputs[0];
         auto output = outputs[0];
         MNN_ASSERT(TensorUtils::getDescribe(input)->dimensionFormat != MNN_DATA_FORMAT_NHWC);
