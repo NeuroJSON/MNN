@@ -41,12 +41,13 @@ ErrorCode FlashAttentionBufExecution::onEncode(const std::vector<Tensor*>& input
             stride *= n;
         }
     }
-    /* tensor cores: NVIDIA sm_75+ (the runtime reports the compute capability only
-     * there), fp32 buffers, a session that opted in and allows reduced precision
-     * (useTensorCores: fp16 operands, fp32 sums), D a multiple of 16;
-     * MNN_ATTENTION_TC=0|1 overrides the opt-in */
+    /* tensor cores: NVIDIA sm_75+ (D <= 128) or sm_70 (Volta's wmma form, D <= 64;
+     * the runtime reports the compute capability only on NVIDIA), fp32 buffers, a
+     * session that opted in and allows reduced precision (useTensorCores: fp16
+     * operands, fp32 sums), D a multiple of 16; MNN_ATTENTION_TC=0|1 overrides the
+     * opt-in */
     const int nvsm = runtime->getNvComputeCapability();
-    const bool tc = nvsm >= 75 && D % 16 == 0 && D <= 128 &&
+    const bool tc = nvsm >= 70 && D % 16 == 0 && D <= (nvsm >= 75 ? 128 : 64) &&
                     mOpenCLBackend->getPrecision() == BackendConfig::Precision_High &&
                     mOpenCLBackend->useTensorCores("MNN_ATTENTION_TC");
     std::set<std::string> options = {"-DHD=" + std::to_string(D)};

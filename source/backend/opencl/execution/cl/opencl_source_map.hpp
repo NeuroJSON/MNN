@@ -414,7 +414,7 @@ const std::map<std::string, std::string> OpenCLProgramMd5Map =
   { "select_buf", "1516b3f3c52ba8e8a0a5cd7f03ea86f2" },
   { "grid_sample_buf", "8b4bd3d6f9154b6dc6fafac3fce1c11e" },
   { "matmul_params_buf", "34fba2156345dcdb8fb07a4081a92fd1" },
-  { "attention_tc_buf", "9edbd6b8b07463eed3c39040daf6af39" },
+  { "attention_tc_buf", "583b6cd95825748545ff0e86bd8bd23b" },
   { "cast", "129055345fd1d576eb398635c81701ab" },
   { "softmax", "aaa633bb6dd2c40f4379d09d754b5adc" },
   { "groupnorm_buf", "7f4b041b77ba98165ab624d94444f327" },

@@ -10,7 +10,8 @@
  * multiple of 16 for the tensor cores, of 4 otherwise).
  *
  * flash_attn_tc (NVIDIA sm_75+, inline PTX as conv_3d_tc_buf.cl; the host
- * builds it with -DMNN_NV_SM): FlashAttention-2. A work-group of 4 warps
+ * builds it with -DMNN_NV_SM; sm_70 has its own form below, wmma, HD <= 64):
+ * FlashAttention-2. A work-group of 4 warps
  * takes 64 queries of one (b, h), a warp 16 of them; key / value tiles of 64
  * go through local memory in fp16; S = Q K^T and O += P V on the tensor
  * cores (fp32 accumulation) with the softmax online in registers: P's
@@ -259,6 +260,223 @@ void flash_attn_tc(__global const float4* restrict Q,
         }
         if (r0 + 8 < Lq) {
             vstore2((float2)(o[j][2] * i1, o[j][3] * i1), 0, ob + (size_t)(r0 + 8) * H * HD + d);
+        }
+    }
+}
+#else /* sm_70 (Volta): no ldmatrix or m16n8 mma; wmma m16n16k16 instead */
+/*
+ * The same FlashAttention-2 work split (64 queries a work-group of 4 warps, 16 a
+ * warp), key / value tiles of 32. wmma's fragment layout is opaque, so the
+ * softmax runs on S stored to local memory (two lanes a query row), P goes back
+ * as fp16, and O's fp32 accumulator lives in local memory too, loaded and stored
+ * as a wmma C fragment around each tile's P V (its per-row rescale then needs no
+ * layout). HD <= 64 (40 KB of local memory at 64).
+ */
+#define BQ 64
+#define BKV 32
+#define NTA 128
+#define LDS (HD + 8)                 /* K / V / Q tile row stride (halves) */
+#define SLD (BKV + 4)                /* S row stride (floats) */
+#define PLD (BKV + 8)                /* P row stride (halves) */
+#define OLD (HD + 4)                 /* O row stride (floats) */
+#define NKQ (BKV * HD / 4)
+#define KPT (NKQ / NTA)
+#define NQQ (BQ * HD / 4)
+#define QPT (NQQ / NTA)
+#define WSCR (16 * SLD * 4 + 16 * PLD * 2 + 16 * OLD * 4)   /* bytes of one warp's scratch */
+
+static inline uint lds_addr(__local const void* p) {
+    return (uint)(size_t)p;
+}
+
+static inline void warp_sync(void) {
+    asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
+}
+
+static inline float shfl_xor(float v, int m) {
+    float r;
+    asm volatile("shfl.sync.bfly.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=f"(r) : "f"(v), "r"(m));
+    return r;
+}
+
+static inline void wm_lda(uint* a, uint addr, int ldm) {
+    asm volatile("wmma.load.a.sync.aligned.row.m16n16k16.shared.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8], %9;"
+                 : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]), "=r"(a[4]), "=r"(a[5]), "=r"(a[6]), "=r"(a[7])
+                 : "r"(addr), "r"(ldm) : "memory");
+}
+
+static inline void wm_ldb_row(uint* b, uint addr, int ldm) {
+    asm volatile("wmma.load.b.sync.aligned.row.m16n16k16.shared.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8], %9;"
+                 : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]), "=r"(b[4]), "=r"(b[5]), "=r"(b[6]), "=r"(b[7])
+                 : "r"(addr), "r"(ldm) : "memory");
+}
+
+static inline void wm_ldb_col(uint* b, uint addr, int ldm) {
+    asm volatile("wmma.load.b.sync.aligned.col.m16n16k16.shared.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8], %9;"
+                 : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]), "=r"(b[4]), "=r"(b[5]), "=r"(b[6]), "=r"(b[7])
+                 : "r"(addr), "r"(ldm) : "memory");
+}
+
+static inline void wm_ldc(float* c, uint addr, int ldm) {
+    asm volatile("wmma.load.c.sync.aligned.row.m16n16k16.shared.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8], %9;"
+                 : "=f"(c[0]), "=f"(c[1]), "=f"(c[2]), "=f"(c[3]), "=f"(c[4]), "=f"(c[5]), "=f"(c[6]), "=f"(c[7])
+                 : "r"(addr), "r"(ldm) : "memory");
+}
+
+static inline void wm_stc(uint addr, const float* c, int ldm) {
+    asm volatile("wmma.store.d.sync.aligned.row.m16n16k16.shared.f32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8}, %9;"
+                 :: "r"(addr), "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]), "f"(c[4]), "f"(c[5]), "f"(c[6]), "f"(c[7]),
+                    "r"(ldm)
+                 : "memory");
+}
+
+static inline void wm_mma_rc(float* c, const uint* a, const uint* b) {   /* A row-major, B column-major */
+    asm volatile("wmma.mma.sync.aligned.row.col.m16n16k16.f32.f32 "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11,%12,%13,%14,%15}, "
+                 "{%16,%17,%18,%19,%20,%21,%22,%23}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(a[4]), "r"(a[5]), "r"(a[6]), "r"(a[7]),
+                   "r"(b[0]), "r"(b[1]), "r"(b[2]), "r"(b[3]), "r"(b[4]), "r"(b[5]), "r"(b[6]), "r"(b[7]));
+}
+
+static inline void wm_mma_rr(float* c, const uint* a, const uint* b) {   /* both row-major */
+    asm volatile("wmma.mma.sync.aligned.row.row.m16n16k16.f32.f32 "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11,%12,%13,%14,%15}, "
+                 "{%16,%17,%18,%19,%20,%21,%22,%23}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(a[4]), "r"(a[5]), "r"(a[6]), "r"(a[7]),
+                   "r"(b[0]), "r"(b[1]), "r"(b[2]), "r"(b[3]), "r"(b[4]), "r"(b[5]), "r"(b[6]), "r"(b[7]));
+}
+
+/* rows [r0, r0 + n) of a [L, H, D] matrix, head h, as fp16 into a local tile (zero past L) */
+static inline void tile_to_local(__local ushort* t, __global const float4* restrict src, const int r0, const int n,
+                                 const int L, const int rowq, const int tid) {
+    for (int e = tid; e < n * HD / 4; e += NTA) {
+        const int row = e / (HD / 4), q = e % (HD / 4);
+        const float4 v = r0 + row < L ? src[(size_t)(r0 + row) * rowq + q] : (float4)(0.0f);
+        vstore_half4_rte(v, 0, (__local half*)(t + row * LDS + q * 4));
+    }
+}
+
+__kernel __attribute__((reqd_work_group_size(NTA, 1, 1)))
+void flash_attn_tc(__global const float4* restrict Q,
+                   __global const float4* restrict K,
+                   __global const float4* restrict V,
+                   __global const float* restrict mask,
+                   __global float* restrict out,
+                   __private const int Lq,
+                   __private const int Lk,
+                   __private const int4 ms,      /* mask strides: batch, head, query (0: broadcast) */
+                   __private const float scale) {
+    /* K and V tiles, then the four warps' scratch (S, P, O), Q staged over the scratch at the start */
+    __local uint4 smem4[(2 * BKV * LDS * 2 + 4 * WSCR + 15) / 16] __attribute__((aligned(32)));
+    __local ushort* Ks = (__local ushort*)smem4;
+    __local ushort* Vs = Ks + BKV * LDS;
+    __local uchar* scr = (__local uchar*)(Vs + BKV * LDS);
+
+    const int tid = get_local_id(0), lane = tid & 31, warp = tid >> 5;
+    const int q0 = get_group_id(0) * BQ, h = get_group_id(1), b = get_group_id(2), H = get_num_groups(1);
+    const int rowq = H * HD / 4;
+    __global const float4* Qb = Q + ((size_t)b * Lq * H + h) * (HD / 4);
+    __global const float4* Kb = K + ((size_t)b * Lk * H + h) * (HD / 4);
+    __global const float4* Vb = V + ((size_t)b * Lk * H + h) * (HD / 4);
+
+    /* this warp's 16 query rows as A fragments over all of D */
+    __local ushort* Qs = (__local ushort*)scr;     /* [BQ][LDS] */
+    tile_to_local(Qs, Qb, q0, BQ, Lq, rowq, tid);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint qa[HD / 16][8];
+#pragma unroll
+    for (int kk = 0; kk < HD / 16; ++kk) {
+        wm_lda(qa[kk], lds_addr(Qs + (warp * 16) * LDS + kk * 16), LDS);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);                  /* Q read: the scratch is free */
+
+    __local float* Ss = (__local float*)(scr + warp * WSCR);             /* [16][SLD] */
+    __local ushort* Ps = (__local ushort*)(Ss + 16 * SLD);              /* [16][PLD] */
+    __local float* Os = (__local float*)(Ps + 16 * PLD);                /* [16][OLD] */
+    const int row = lane >> 1, half_ = lane & 1;                        /* two lanes a query row */
+    const int qr = q0 + warp * 16 + row;
+    for (int d = half_ * (HD / 2); d < (half_ + 1) * (HD / 2); ++d) {
+        Os[row * OLD + d] = 0.0f;
+    }
+    const float sl = scale * LOG2E;
+#ifndef NO_MASK
+    __global const float* mrow = mask + (size_t)b * ms.x + (size_t)h * ms.y + (size_t)min(qr, Lq - 1) * ms.z;
+#endif
+    float mx = -1e30f, l = 0.0f;
+
+    for (int k0 = 0; k0 < Lk; k0 += BKV) {
+        barrier(CLK_LOCAL_MEM_FENCE);               /* the last tile's reads are done */
+        tile_to_local(Ks, Kb, k0, BKV, Lk, rowq, tid);
+        tile_to_local(Vs, Vb, k0, BKV, Lk, rowq, tid);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        /* S = Q K^T (16 x BKV): K's tile read column-major is K^T */
+#pragma unroll
+        for (int n = 0; n < BKV / 16; ++n) {
+            float c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int kk = 0; kk < HD / 16; ++kk) {
+                uint kb[8];
+                wm_ldb_col(kb, lds_addr(Ks + (n * 16) * LDS + kk * 16), LDS);
+                wm_mma_rc(c, qa[kk], kb);
+            }
+            wm_stc(lds_addr(Ss + n * 16), c, SLD);
+        }
+        warp_sync();
+        /* the online softmax (log2 domain) on this lane's half row */
+        const int j0 = half_ * (BKV / 2);
+        float v[BKV / 2], m = mx;
+#pragma unroll
+        for (int e = 0; e < BKV / 2; ++e) {
+            const int j = k0 + j0 + e;
+            float t = Ss[row * SLD + j0 + e] * sl;
+#ifndef NO_MASK
+            if (j < Lk) {
+                t += mrow[j] * LOG2E;
+            }
+#endif
+            v[e] = j < Lk ? t : -1e30f;
+            m = fmax(m, v[e]);
+        }
+        m = fmax(m, shfl_xor(m, 1));
+        const float cr = native_exp2(mx - m);
+        mx = m;
+        l *= cr;
+#pragma unroll
+        for (int e = 0; e < BKV / 2; ++e) {
+            const float p = native_exp2(v[e] - m);
+            l += p;
+            vstore_half_rte(p, 0, (__local half*)(Ps + row * PLD + j0 + e));
+        }
+        for (int d = half_ * (HD / 2); d < (half_ + 1) * (HD / 2); ++d) {
+            Os[row * OLD + d] *= cr;
+        }
+        warp_sync();
+        /* O += P V */
+#pragma unroll
+        for (int n = 0; n < HD / 16; ++n) {
+            float c[8];
+            wm_ldc(c, lds_addr(Os + n * 16), OLD);
+#pragma unroll
+            for (int kk = 0; kk < BKV / 16; ++kk) {
+                uint pa[8], vb[8];
+                wm_lda(pa, lds_addr(Ps + kk * 16), PLD);
+                wm_ldb_row(vb, lds_addr(Vs + (kk * 16) * LDS + n * 16), LDS);
+                wm_mma_rr(c, pa, vb);
+            }
+            wm_stc(lds_addr(Os + n * 16), c, OLD);
+        }
+        warp_sync();
+    }
+    /* the row sum over the lane pair, then O / l */
+    l += shfl_xor(l, 1);
+    const float il = 1.0f / l;
+    if (qr < Lq) {
+        __global float* ob = out + (((size_t)b * Lq + qr) * H + h) * HD;
+        for (int d = half_ * (HD / 2); d < (half_ + 1) * (HD / 2); d += 4) {
+            vstore4((float4)(Os[row * OLD + d], Os[row * OLD + d + 1], Os[row * OLD + d + 2], Os[row * OLD + d + 3]) * il,
+                    0, ob + d);
         }
     }
 }
