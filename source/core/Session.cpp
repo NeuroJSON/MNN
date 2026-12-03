@@ -124,6 +124,9 @@ void Session::ModeGroup::setHint(Interpreter::HintMode hint, int value) {
         case Interpreter::GPU_TENSOR_CORES:
             runtimeHint.gpuTensorCores = value;
             break;
+        case Interpreter::KEEP_SESSION_INPUTS:
+            runtimeHint.keepSessionInputs = value;
+            break;
         default:
             break;
     }

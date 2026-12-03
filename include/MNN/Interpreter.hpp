@@ -269,7 +269,12 @@ public:
         // OpenCL on NVIDIA: 1 runs 1x1 convolutions and the general Attention (cross
         // attention, key masks) on the tensor cores, fp16 operands and fp32 sums, when
         // the precision is Normal or Low. Default 0: fp32 (NVIDIA's OpenCL has no fp16).
-        GPU_TENSOR_CORES = 19
+        GPU_TENSOR_CORES = 19,
+
+        // 1 keeps the session's input tensors through a run: their memory is not reused
+        // after their last reader, so inputs that do not change between runs need not be
+        // set again. Default 0: an input is valid only until the run reads it.
+        KEEP_SESSION_INPUTS = 20
     };
 
     enum ExternalPathType {

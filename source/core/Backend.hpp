@@ -87,6 +87,8 @@ struct RuntimeHint {
 
     // OpenCL on NVIDIA: the tensor-core 1x1 convolution and attention (Interpreter::GPU_TENSOR_CORES)
     int gpuTensorCores = 0;
+    // the session's inputs not recycled after their last reader (Interpreter::KEEP_SESSION_INPUTS)
+    int keepSessionInputs = 0;
 };
 /** abstract backend */
 class Backend : public NonCopyable {

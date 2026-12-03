@@ -74,10 +74,13 @@ static Backend::StorageType _getTensorStorageType(const Tensor* tensor, bool out
     return Backend::DYNAMIC;
 }
 
-static bool _needRelease(const Tensor* tensor, bool inputOutside) {
+static bool _needRelease(const Tensor* tensor, bool inputOutside, bool keepInputs) {
     auto des   = TensorUtils::getDescribe(tensor);
     auto desO   = TensorUtils::getDescribeOrigin(tensor);
     auto usage = des->usage;
+    if (keepInputs && TensorUsage::INPUT == usage) {
+        return false;
+    }
     if (0 != des->useCount) {
         return false;
     }
@@ -98,7 +101,7 @@ static bool _needRelease(const Tensor* tensor, bool inputOutside) {
     }
     return true;
 }
-static void _releaseTensor(Tensor* origin, bool mAllocInput, int group) {
+static void _releaseTensor(Tensor* origin, bool mAllocInput, int group, bool keepInputs) {
     auto des = TensorUtils::getDescribe(origin);
     if (des->usage != Tensor::InsideDescribe::CONSTANT) {
         des->useCount -= 1;
@@ -106,7 +109,7 @@ static void _releaseTensor(Tensor* origin, bool mAllocInput, int group) {
     if (des->group != group) {
         return;
     }
-    auto needRelease = _needRelease(origin, !mAllocInput);
+    auto needRelease = _needRelease(origin, !mAllocInput, keepInputs);
     if (needRelease) {
         TensorUtils::getDescribeOrigin(origin)->mem = nullptr;
     }
@@ -1044,9 +1047,10 @@ ErrorCode Pipeline::_allocForTensor(int index, bool allocInput) {
                     return code;
                 }
             }
-            // Free mid tensor
+            // Free mid tensor (not the session's inputs with KEEP_SESSION_INPUTS)
+            const bool keepInputs = nullptr != mRuntime && mRuntime->hint().keepSessionInputs > 0;
             for (auto t : iter.workInputs) {
-                _releaseTensor(t, allocInput, index);
+                _releaseTensor(t, allocInput, index, keepInputs);
             }
         }
     }
