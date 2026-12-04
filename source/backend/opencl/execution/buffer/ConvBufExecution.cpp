@@ -18,6 +18,10 @@
 #include "HalfRne.hpp"
 #include "TcGemmLayout.hpp"
 #include <algorithm>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string>
 #include <cstdlib>
 #include <thread>
 #include <vector>
@@ -168,6 +172,95 @@ void ConvBufExecution::_generateFilterConvertRegion(Tensor* virtualFilter, Tenso
     }
 }
 
+/* 8-bit weights to the 1x1 layout on the GPU: dst [rows][ldo] = w [co][ci] dequantized and
+   transposed, the padding zero; w in groups of gsize, each with its scale (and, asym, its
+   offset), as ConvolutionCommon::load turns them into float (no fused multiply-add, so the
+   same values). A quarter of fp32's bytes go to the GPU (a 1.8 B-weight model's 7.1 GB took
+   9 s over PCIe x1). */
+static const char* kDequant1x1Src = R"CL(
+#pragma OPENCL FP_CONTRACT OFF
+__kernel void dequant_t1x1(__global const char* w, __global const float* a, __global float* dst, __global half* dsth,
+                           int co, int ci, int ldo, int rows, int gsize, int asym) {
+    const int o = get_global_id(0), i = get_global_id(1);
+    if (o >= ldo || i >= rows) {
+        return;
+    }
+    float v = 0.0f;
+    if (o < co && i < ci) {
+        const size_t s = (size_t)o * ci + i;
+        const int g = (int)(s / gsize);
+        const float alpha = asym ? a[2 * g + 1] : a[g], mn = asym ? a[2 * g] : 0.0f;
+        const float p = (float)w[s] * alpha;
+        v = p + mn;
+    }
+#ifdef OUT_HALF
+    vstore_half_rte(v, (size_t)i * ldo + o, dsth);
+#else
+    dst[(size_t)i * ldo + o] = v;
+#endif
+}
+)CL";
+
+/* weights already 8-bit in groups: written to filter ([rows][ldo], fp32 or fp16) on the GPU;
+   false (nothing written) when this cannot be done, for the CPU path */
+static bool dequantTranspose1x1(OpenCLRuntime* rt, const ConvolutionCommon::Int8Common* q, cl::Buffer& filter, bool half,
+                                int co, int ci, int ldo, int rows) {
+    static std::mutex lock;
+    static std::map<std::pair<OpenCLRuntime*, bool>, std::shared_ptr<KernelWrap>> kernels;
+    const size_t n = q->weight.size();
+    const int groups = q->asymmetric ? q->alphaSize / 2 : q->alphaSize;
+    if (q->weight.get() == nullptr || n != (size_t)co * ci || groups <= 0 || n % groups != 0 || n / groups > 0x7fffffff ||
+        (size_t)rows * ldo > 0x7fffffff) {
+        return false;
+    }
+    auto alpha = const_cast<ConvolutionCommon::Int8Common*>(q)->getAlphaFloat();
+    if (alpha == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> g(lock);
+    auto& k = kernels[std::make_pair(rt, half)];
+    if (!k) {
+        std::set<std::string> opt;
+        if (half) {
+            opt.emplace("-DOUT_HALF");
+        }
+        k = rt->buildKernelFromSource(kDequant1x1Src, "dequant_t1x1", opt, 1);
+        if (!k) {
+            return false;
+        }
+    }
+    cl_int err = CL_SUCCESS;
+    cl::Buffer wb(rt->context(), CL_MEM_READ_ONLY, n, nullptr, &err);
+    if (err != CL_SUCCESS) {
+        return false;
+    }
+    const size_t an = (size_t)q->alphaSize * sizeof(float);
+    cl::Buffer ab(rt->context(), CL_MEM_READ_ONLY, an, nullptr, &err);
+    if (err != CL_SUCCESS) {
+        return false;
+    }
+    auto& queue = rt->commandQueue();
+    err = queue.enqueueWriteBuffer(wb, CL_FALSE, 0, n, q->weight.get());
+    err |= queue.enqueueWriteBuffer(ab, CL_FALSE, 0, an, alpha);
+    const int gsize = (int)(n / groups), asym = q->asymmetric ? 1 : 0;
+    auto& kk = k->get();
+    int idx = 0;
+    err |= kk.setArg(idx++, wb);
+    err |= kk.setArg(idx++, ab);
+    err |= kk.setArg(idx++, filter);
+    err |= kk.setArg(idx++, filter);
+    err |= kk.setArg(idx++, co);
+    err |= kk.setArg(idx++, ci);
+    err |= kk.setArg(idx++, ldo);
+    err |= kk.setArg(idx++, rows);
+    err |= kk.setArg(idx++, gsize);
+    err |= kk.setArg(idx++, asym);
+    const size_t gx = ROUND_UP(ldo, 64), gy = rows;
+    err |= queue.enqueueNDRangeKernel(kk, cl::NullRange, cl::NDRange(gx, gy), cl::NDRange(64, 1));
+    err |= queue.finish();   /* wb and ab go when this returns */
+    return err == CL_SUCCESS;
+}
+
 // dst [ci][ldo] = src [co][ci] as T, the rest of dst (bytes in all) zero
 template <typename T>
 static void transposeWeight1x1(std::vector<T>& tmp, size_t bytes, const float* src, int co, int ci, int ldo) {
@@ -259,14 +352,43 @@ ConvBufExecution::ConvBufExecution(const std::vector<Tensor *> &inputs, const st
         mResource->mRasterExe.reset(new RasterBufExecution({mResource->mFilter.get()}, op, mOpenCLBackend));
     } else {
         int weightSize   = 0;
+        /* 8-bit weights of a 1x1 convolution that will not take the tensor-core path: kept
+           8-bit here and turned into float on the GPU (dequantTranspose1x1);
+           MNN_GPU_DEQUANT=0 turns this off */
+        const bool is1x1 = (mResource->mKernelHeight == mResource->mKernelWidth && mResource->mKernelHeight == 1 && mPaddings[0] == 0 &&
+                            mPaddings[1] == 0 && mResource->mStrides[0] == 1 && mResource->mStrides[1] == 1);
+        bool gpuDequant = false;
+        if (nullptr != conv2dParams->quanParameter() && is1x1 && !mResource->mPrelu &&
+            conv2dParams->quanParameter()->index() == nullptr && !conv2dParams->quanParameter()->has_scaleInt() &&
+            (conv2dParams->quanParameter()->type() == 1 || conv2dParams->quanParameter()->type() == 2) &&
+            mOpenCLBackend->getRuntime()->hint().useCachedMmap <= 1) {
+            const char* e = std::getenv("MNN_GPU_DEQUANT");
+            const int nvsm = mOpenCLBackend->getOpenCLRuntime()->getNvComputeCapability();
+            const int ci0 = mResource->mInputChannel, co0 = mResource->mOutputChannel;
+            const bool tc = nvsm >= 70 && mOpenCLBackend->getPrecision() == BackendConfig::Precision_High &&
+                            mOpenCLBackend->useTensorCores("MNN_CONV1X1_TC") && ci0 % 32 == 0 && co0 % 64 == 0;
+            gpuDequant = !tc && !(e && atoi(e) == 0);
+        }
         if (nullptr != conv2dParams->quanParameter()) {
             bool forceFloat = conv2dParams->quanParameter()->index() != nullptr;
-            quanCommon = ConvolutionCommon::load(op, backend, forceFloat);
-            OPENCL_CHECK_PTR_CTOR(quanCommon);
-            mFilterDataPtr = quanCommon->weightFloat.get();
-            weightSize = quanCommon->weightFloat.size();
+            if (gpuDequant) {
+                quanCommon = ConvolutionCommon::load(op, backend, false, true);
+                gpuDequant = quanCommon && quanCommon->weight.get() != nullptr &&
+                             (size_t)quanCommon->weight.size() == (size_t)mResource->mInputChannel * mResource->mOutputChannel;
+                if (!gpuDequant) {
+                    quanCommon.reset();
+                }
+            }
+            if (!gpuDequant) {
+                quanCommon = ConvolutionCommon::load(op, backend, forceFloat);
+                OPENCL_CHECK_PTR_CTOR(quanCommon);
+                mFilterDataPtr = quanCommon->weightFloat.get();
+                weightSize = quanCommon->weightFloat.size();
+            } else {
+                weightSize = quanCommon->weight.size();
+            }
         }
-        if (mFilterDataPtr == nullptr) {
+        if (mFilterDataPtr == nullptr && !gpuDequant) {
             mFilterDataPtr = conv2dParams->weight()->data();
             weightSize = conv2dParams->weight()->size();
         }
@@ -289,7 +411,7 @@ ConvBufExecution::ConvBufExecution(const std::vector<Tensor *> &inputs, const st
         const int ci = mResource->mInputChannel, co = mResource->mOutputChannel;
         if (isConv1x1 && nvsm >= 70 && mOpenCLBackend->getPrecision() == BackendConfig::Precision_High &&
             mOpenCLBackend->useTensorCores("MNN_CONV1X1_TC") && !mResource->mPrelu && ci % 32 == 0 &&
-            co % 64 == 0 && weightSize >= ci * co) {
+            co % 64 == 0 && weightSize >= ci * co && mFilterDataPtr != nullptr) {
             const char* eb = std::getenv("MNN_CONV1X1_TC_BN");
             /* sm_70: 128 wherever it divides (its own layout, TcGemmLayout.hpp) */
             int BN = nvsm < 75 ? tcGemmVoltaBN(co) : (co % 128 == 0 && co >= 2048) ? 128 : 64;
@@ -362,7 +484,21 @@ ConvBufExecution::ConvBufExecution(const std::vector<Tensor *> &inputs, const st
             // stride N) this took ~14 ns a weight, and the blocking CL_MAP_WRITE also read the
             // buffer back first (9 of a 1.2 B model's 16 s session creation on an RTX 4090)
             cl_int error;
-            if (mOpenCLBackend->getPrecision() != BackendConfig::Precision_High) {
+            const bool half = mOpenCLBackend->getPrecision() != BackendConfig::Precision_High;
+            const int ldo = ROUND_UP(mResource->mOutputChannel, mResource->mAlignN);
+            const int rows = (int)(buffer_size / (half ? sizeof(half_float::half) : sizeof(float)) / ldo);
+            if (quanCommon && mFilterDataPtr == nullptr) {
+                /* the 8-bit weights, on the GPU; else back to float here */
+                if (dequantTranspose1x1(mOpenCLBackend->getOpenCLRuntime(), quanCommon.get(), filterBuffer, half,
+                                        mResource->mOutputChannel, mResource->mInputChannel, ldo, rows)) {
+                    error = CL_SUCCESS;
+                    goto weightsDone;
+                }
+                quanCommon = ConvolutionCommon::load(op, backend, false);
+                OPENCL_CHECK_PTR_CTOR(quanCommon);
+                mFilterDataPtr = quanCommon->weightFloat.get();
+            }
+            if (half) {
                 static thread_local std::vector<half_float::half> tmp;
                 transposeWeight1x1<half_float::half>(tmp, buffer_size, mFilterDataPtr, mResource->mOutputChannel,
                                                      mResource->mInputChannel, ROUND_UP(mResource->mOutputChannel, mResource->mAlignN));
@@ -379,6 +515,7 @@ ConvBufExecution::ConvBufExecution(const std::vector<Tensor *> &inputs, const st
                     std::vector<float>().swap(tmp);
                 }
             }
+        weightsDone:
             if (error != CL_SUCCESS) {
                 MNN_ERROR("ConvBufExecution: cannot write the weights (%d)\n", error);
             }
