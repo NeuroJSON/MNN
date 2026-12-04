@@ -881,7 +881,8 @@ void ConvolutionCommon::getConvParameters(std::shared_ptr<Int8Common> *quanCommo
     *originWeight = nullptr;
     *originWeightSize = 0;
     if (nullptr != conv2d->quanParameter()) {
-        bool forceFloat = conv2d->quanParameter()->index() != nullptr;
+        /* SparseConv3D has no int8 kernels: its quantized weights come back as float */
+        bool forceFloat = conv2d->quanParameter()->index() != nullptr || op->type() == OpType_SparseConv3D;
         *quanCommon = load(op, backend, forceFloat);
         *originWeight     = (*quanCommon)->weightFloat.get();
         *originWeightSize = (*quanCommon)->weightFloat.size();

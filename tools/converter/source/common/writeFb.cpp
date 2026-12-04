@@ -32,13 +32,22 @@ static void _postTreatOp(std::unique_ptr<OpT>& op, FileLoader* fl, const PostTre
     if (config.alignDenormalizedValue) {
         AlignDenormalizedValue(op);
     }
+    /* weight quantization first: it reads float weights, and the fp16 cast keeps away from
+       the convolutions it has quantized, so --weightQuantBits with --fp16 quantizes them
+       and stores the other parameters in fp16 */
+    const bool quantFirst = config.weightQuantBits > 0 && !config.detectSparseSpeedUp;
+    if (quantFirst) {
+        WeightQuantAndCoding(op, config, &context);
+    }
     if (config.saveHalfFloat) {
         CastParamsToHalf(op, config.saveHalfFloatLossless);
     }
     if (config.detectSparseSpeedUp) {
         AddSparseInfo(op, context.proto);
     }
-    WeightQuantAndCoding(op, config, &context);
+    if (!quantFirst) {
+        WeightQuantAndCoding(op, config, &context);
+    }
     if (needExternalWeight) {
         RemoveAndStoreParam(op, &weightPath, offset);
     }

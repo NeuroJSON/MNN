@@ -79,7 +79,8 @@ void WeightQuantAndCoding(std::unique_ptr<MNN::OpT>& op, const modelConfig& conf
 
     if (opType != MNN::OpType_Convolution && opType != MNN::OpType_ConvolutionDepthwise &&
         opType != MNN::OpType_Deconvolution && opType != MNN::OpType_DeconvolutionDepthwise &&
-        opType != MNN::OpType_ConvInt8 && opType != MNN::OpType_DepthwiseConvInt8) {
+        opType != MNN::OpType_ConvInt8 && opType != MNN::OpType_DepthwiseConvInt8 &&
+        opType != MNN::OpType_SparseConv3D) {   /* SparseConv3D: Convolution2D parameter, [K][Co] weights */
             return;
     }
     auto param = op->main.AsConvolution2D();
@@ -184,7 +185,8 @@ void WeightQuantAndCoding(std::unique_ptr<MNN::OpT>& op, const modelConfig& conf
         case MNN::OpType_Convolution:
         case MNN::OpType_ConvolutionDepthwise:
         case MNN::OpType_Deconvolution:
-        case MNN::OpType_DeconvolutionDepthwise: {
+        case MNN::OpType_DeconvolutionDepthwise:
+        case MNN::OpType_SparseConv3D: {   /* its "channels" are runs of the [K][Co] weights: loaded back as float */
             weightData = std::move(param->weight);
             if (useHqq) {
                 hqqRes = _HQQQuant(weightData, bits, block_size, asymmetricQuantFlag);
