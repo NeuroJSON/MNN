@@ -260,8 +260,8 @@ Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
 
     /* unit.kernel will be assigned per-encode. */
     /* Tensor-core path: NVIDIA sm_70+ (the runtime reports the compute
-     * capability only for NVIDIA devices), fp32 buffers, Cin % 32 == 0,
-     * Cout % 32 == 0. MNN_CONV3D_TC=0 disables it. A kernel that fails to
+     * capability only for NVIDIA devices), fp32 buffers, Cin % 32 == 0 or
+     * Cin >= 8 (zero-padded), Cout % 32 == 0. MNN_CONV3D_TC=0 disables it. A kernel that fails to
      * build leaves mTcBN = 0 and the fp32 kernels in use. */
     static int s_tc = -1;
     if (s_tc < 0) {
@@ -270,16 +270,30 @@ Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
     }
     const int nvsm = runtime->getNvComputeCapability();
     if (s_tc && nvsm >= 70 && mOpenCLBackend->getPrecision() != BackendConfig::Precision_Low &&
-        Cin % 32 == 0 && Cout % 32 == 0) {
+        (Cin % 32 == 0 || Cin >= 8) && Cout % 32 == 0) {
         const int BN = (Cout % 64 == 0) ? 64 : 32, BK = 32;
         std::set<std::string> tcOptions = {"-DMNN_NV_SM=" + std::to_string(nvsm), "-DBN=" + std::to_string(BN)};
+        if (Cin % BK != 0) {
+            tcOptions.insert("-DTC_PAD_CIN");
+        }
         mKernelTC = runtime->buildKernel("conv_3d_tc_buf", "conv_3d_buf_tc", tcOptions,
                                          mOpenCLBackend->getPrecision());
+        /* the same kernel reading a planar NCHW input in place (the network's
+         * first convolution, see use_nchw_kernel in onEncode) */
+        std::set<std::string> nchwOptions = tcOptions;
+        nchwOptions.erase("-DTC_PAD_CIN");
+        nchwOptions.insert("-DTC_NCHW_IN");
+        mKernelTCNchw = runtime->buildKernel("conv_3d_tc_buf", "conv_3d_buf_tc", nchwOptions,
+                                             mOpenCLBackend->getPrecision());
         if (mKernelTC != nullptr) {
-            const int Kvol = Kd * Kh * Kw, csteps = Cin / BK;
+            /* Cin not a multiple of BK (e.g. a cascade stage's 9 input
+             * channels): zero-padded weights; the kernel reads the missing
+             * input channel blocks as 0. Not for Cin < 8, where the padding
+             * would cost more than the fp32 kernel. */
+            const int Kvol = Kd * Kh * Kw, csteps = UP_DIV(Cin, BK);
             size_t n_half = 0;
             const uint8_t* w_half = conv3dWeightHalf(conv3d, &n_half);
-            std::vector<uint16_t> w16(static_cast<size_t>(Cout) * Cin * Kvol);
+            std::vector<uint16_t> w16(static_cast<size_t>(Cout) * csteps * BK * Kvol, 0);
             conv3d_parallel_for(Cout, [&](int oc) {
                 for (int ic = 0; ic < Cin; ++ic) {
                     for (int k = 0; k < Kvol; ++k) {
@@ -385,17 +399,17 @@ ErrorCode Conv3DBufExecution::onEncode(const std::vector<Tensor*>& inputs,
         const char* e = std::getenv("MNN_CONV3D_LEGACY");
         s_legacy = (e && e[0] == '1') ? 1 : 0;
     }
-    if (!use_nchw_kernel && mTcBN > 0) {
+    if (mTcBN > 0 && (!use_nchw_kernel || mKernelTCNchw != nullptr)) {
         const int BM = 128, NT = 256;
         const long vox = static_cast<long>(Dout) * Hout * Wout;
-        unit.kernel = mKernelTC;
+        unit.kernel = use_nchw_kernel ? mKernelTCNchw : mKernelTC;
         uint32_t idx = 0;
         cl_int ret = CL_SUCCESS;
-        ret |= unit.kernel->get().setArg(idx++, openCLBuffer(in));
+        ret |= unit.kernel->get().setArg(idx++, openCLBuffer(use_nchw_kernel ? read_from : in));
         ret |= unit.kernel->get().setArg(idx++, *mKernelBuffer16);
         ret |= unit.kernel->get().setArg(idx++, *mBiasBuffer);
         ret |= unit.kernel->get().setArg(idx++, openCLBuffer(out));
-        const int iargs[] = {Cinblk, Din, Hin, Win, Dout, Hout, Wout, mKernelD, mKernelH, mKernelW,
+        const int iargs[] = {use_nchw_kernel ? Cin : Cinblk, Din, Hin, Win, Dout, Hout, Wout, mKernelD, mKernelH, mKernelW,
                              mStrideD, mStrideH, mStrideW, mPadD, mPadH, mPadW};
         for (int v : iargs) {
             ret |= unit.kernel->get().setArg(idx++, v);

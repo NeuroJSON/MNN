@@ -77,6 +77,7 @@ private:
     // PTX WMMA, fp16 inputs / fp32 accumulation, with its own fp16 weight copy
     // packed W16[Cout/BN][Cin/32][Kvol][32][BN]. Used when mTcBN > 0.
     std::shared_ptr<KernelWrap> mKernelTC = nullptr;
+    std::shared_ptr<KernelWrap> mKernelTCNchw = nullptr;   // NCHW (network-input) variant
     std::shared_ptr<cl::Buffer> mKernelBuffer16;
     int mTcBN = 0;
     std::shared_ptr<KernelWrap> mKernelNC4    = nullptr;

@@ -28,7 +28,9 @@
  *
  * (channel chunk outer, kernel position inner: consecutive steps reread the
  * same input planes, which keeps the 3x3x3 halo in L2). Output is NC4DHW4
- * fp32 plus bias. The host requires Cin % BK == 0 and Cout % BN == 0.
+ * fp32 plus bias. The host requires Cout % BN == 0; Cin is zero-padded to a
+ * multiple of BK (the input's channel blocks past in_cblock read as 0, the
+ * packed weights are 0 there).
  *
  * Global size (ceil(M/BM) * NT, Cout/BN), local size (NT, 1).
  */
@@ -162,7 +164,16 @@ static inline void cp_async_wait_all(void) {
 #endif
 
 /* input quads of k-step s into registers (zero outside the volume) */
-static inline void load_a(const int s, float4* ra, __global const float4* restrict input,
+/* the input: NC4DHW4 float4s, or (TC_NCHW_IN) the planar NCHW floats of a
+ * network input read in place; in_cb is the channel-block count (NC4DHW4) or
+ * the channel count (NCHW) */
+#ifdef TC_NCHW_IN
+#define TC_INPUT_T float
+#else
+#define TC_INPUT_T float4
+#endif
+
+static inline void load_a(const int s, float4* ra, __global const TC_INPUT_T* restrict input, const int in_cb,
                           const int q0, const bool mvalid, const int iz0, const int iy0, const int ix0,
                           const int in_d, const int in_h, const int in_w, const int in_dhw,
                           const int kvol, const int kh, const int kw) {
@@ -178,7 +189,20 @@ static inline void load_a(const int s, float4* ra, __global const float4* restri
 #pragma unroll
     for (int i = 0; i < QPT; ++i) {
         const int cb = cc * (BK / 4) + q0 + i * TPV;
+#if defined(TC_NCHW_IN)
+        const size_t o = (size_t)(cb * 4) * in_dhw + sp;
+        const int c = cb * 4;
+        ra[i] = v ? (float4)(c < in_cb ? input[o] : 0.0f, c + 1 < in_cb ? input[o + in_dhw] : 0.0f,
+                             c + 2 < in_cb ? input[o + 2 * (size_t)in_dhw] : 0.0f,
+                             c + 3 < in_cb ? input[o + 3 * (size_t)in_dhw] : 0.0f)
+                  : (float4)(0.0f);
+#elif defined(TC_PAD_CIN)
+        /* Cin % BK != 0 only: the guard costs the other layers ~2x (the
+         * loads lose their vectorized form) */
+        ra[i] = (v && cb < in_cb) ? input[(size_t)cb * in_dhw + sp] : (float4)(0.0f);
+#else
         ra[i] = v ? input[(size_t)cb * in_dhw + sp] : (float4)(0.0f);
+#endif
     }
 }
 
@@ -224,7 +248,7 @@ static inline void store_b(const uint4* rb, __local ushort* bs, const int tid) {
 #endif
 
 __kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
-void conv_3d_buf_tc(__global const float4* restrict input,
+void conv_3d_buf_tc(__global const TC_INPUT_T* restrict input,
                     __global const uint4* restrict weight16,
                     __global const float4* restrict bias,
                     __global float4* restrict output,
@@ -276,7 +300,11 @@ void conv_3d_buf_tc(__global const float4* restrict input,
     const int ix0 = ow * sw - pw;
 
     const int kvol   = kd * kh * kw;
-    const int nsteps = kvol * ((in_cblock * 4) / BK);
+#ifdef TC_NCHW_IN
+    const int nsteps = kvol * ((in_cblock + BK - 1) / BK);       /* in_cblock = Cin */
+#else
+    const int nsteps = kvol * ((in_cblock * 4 + BK - 1) / BK);
+#endif
     __global const uint4* wblk = weight16 + (size_t)nblk * nsteps * NBV;
 
 #if TC_PATH == 0
@@ -303,7 +331,7 @@ void conv_3d_buf_tc(__global const float4* restrict input,
 #endif
 
     /* prologue: step 0 into buffer 0 */
-    load_a(0, ra, input, q0, mvalid, iz0, iy0, ix0, in_d, in_h, in_w, in_dhw, kvol, kh, kw);
+    load_a(0, ra, input, in_cblock, q0, mvalid, iz0, iy0, ix0, in_d, in_h, in_w, in_dhw, kvol, kh, kw);
 #if TC_CPASYNC
     copy_b(wblk, Bs, tid);
 #else
@@ -328,7 +356,7 @@ void conv_3d_buf_tc(__global const float4* restrict input,
 #else
             load_b(wblk + (size_t)(s + 1) * NBV, rb, tid);
 #endif
-            load_a(s + 1, ra, input, q0, mvalid, iz0, iy0, ix0, in_d, in_h, in_w, in_dhw, kvol, kh, kw);
+            load_a(s + 1, ra, input, in_cblock, q0, mvalid, iz0, iy0, ix0, in_d, in_h, in_w, in_dhw, kvol, kh, kw);
         }
 #pragma unroll
         for (int kk = 0; kk < BK / 16; ++kk) {
