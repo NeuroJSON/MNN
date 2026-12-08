@@ -7,6 +7,7 @@
 //
 
 #include <math.h>
+#include <cstdlib>
 #include "MNN_generated.h"
 #include "OnnxExtraManager.hpp"
 namespace MNN {
@@ -173,6 +174,32 @@ class OnnxInstanceNormalTransform : public OnnxExtraManager::Transform {
             }
             needScale = false;
         } while (false);
+        // MNN_INSTANCENORM_NATIVE=1: one InstanceNorm op (statistics computed
+        // at run time, gamma / beta in its BatchNorm parameter) that works on
+        // the NC4HW4 layout directly. The default lowering below reshapes to
+        // [N, C, -1] and runs LayerNorm + Scale, which costs a layout copy
+        // (Raster) to NCHW and back around every normalization: on 3D U-Nets
+        // (nnU-Net, SIAM) the largest single cost after the convolutions.
+        // Needs a runtime with the one-input InstanceNorm (CPU, OpenCL buffer).
+        static const bool kNative = [] {
+            const char* e = std::getenv("MNN_INSTANCENORM_NATIVE");
+            return e != nullptr && e[0] == '1';
+        }();
+        if (kNative && scaleConst) {
+            const int ch = inputs[1]->getInfo()->size;
+            std::unique_ptr<MNN::OpT> inOp(new MNN::OpT);
+            inOp->type       = OpType_InstanceNorm;
+            inOp->main.type  = OpParameter_BatchNorm;
+            inOp->main.value = new BatchNormT;
+            auto param       = inOp->main.AsBatchNorm();
+            param->channels  = ch;
+            param->epsilon   = epsilon;
+            param->slopeData.assign(inputs[1]->readMap<float>(), inputs[1]->readMap<float>() + ch);
+            param->biasData.assign(inputs[2]->readMap<float>(), inputs[2]->readMap<float>() + ch);
+            auto res = Variable::create(Expr::create(inOp.get(), {inputs[0]}));
+            res->setName(expr->name());
+            return res->expr().first;
+        }
         auto originShape = _Shape(inputs[0], NCHW);
         auto inputDim3 = _Reshape(inputs[0], {0, 0, -1}, NCHW);
         

@@ -23,6 +23,8 @@ private:
     AutoStorage<float> mScale;
     AutoStorage<float> mBias;
     float mEpsilon;
+    bool mRelu   = false;   // one-input form: a (Leaky)ReLU fused in (BatchNorm.Adata = {slope})
+    float mSlope = 0.0f;
 };
 } // namespace MNN
 
