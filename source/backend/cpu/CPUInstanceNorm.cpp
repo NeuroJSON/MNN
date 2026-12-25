@@ -46,11 +46,12 @@ CPUInstanceNorm::CPUInstanceNorm(Backend* backend, const MNN::Op* op) : Executio
 
 ErrorCode CPUInstanceNorm::onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
     MNN_ASSERT(1 == outputs.size());
-    if (1 == inputs.size()) {
+    if (1 == inputs.size() || 2 == inputs.size()) {
         // ONNX InstanceNormalization (converter, MNN_INSTANCENORM_NATIVE=1):
         // per (batch, channel) mean / variance over the spatial dims computed
         // here, then y = (x - mean) / sqrt(var + eps) * gamma + beta, on the
-        // NC4HW4 layout ([C/4][spatial][4] per batch).
+        // NC4HW4 layout ([C/4][spatial][4] per batch). A second input of the
+        // same shape is a residual, added before the fused (Leaky)ReLU.
         auto input             = inputs[0];
         auto output            = outputs[0];
         MNN_ASSERT(MNN_DATA_FORMAT_NC4HW4 == TensorUtils::getDescribe(input)->dimensionFormat);
@@ -63,7 +64,9 @@ ErrorCode CPUInstanceNorm::onExecute(const std::vector<Tensor*>& inputs, const s
         for (int b = 0; b < batch; ++b) {
             const float* src = input->host<float>() + static_cast<size_t>(b) * batchStride;
             float* dst       = output->host<float>() + static_cast<size_t>(b) * batchStride;
+            const float* res = inputs.size() == 2 ? inputs[1]->host<float>() + static_cast<size_t>(b) * batchStride : nullptr;
             MNN_CONCURRENCY_BEGIN(ic, channelsDiv4);
+            const float* r = res != nullptr ? res + static_cast<size_t>(ic) * area * 4 : nullptr;
             const float* x = src + static_cast<size_t>(ic) * area * 4;
             float* y       = dst + static_cast<size_t>(ic) * area * 4;
             double sum[4] = {0, 0, 0, 0};
@@ -91,7 +94,7 @@ ErrorCode CPUInstanceNorm::onExecute(const std::vector<Tensor*>& inputs, const s
             }
             for (size_t i = 0; i < area; ++i) {
                 for (int k = 0; k < 4; ++k) {
-                    const float v = x[i * 4 + k] * gamma[k] + beta[k];
+                    const float v = x[i * 4 + k] * gamma[k] + beta[k] + (r != nullptr ? r[i * 4 + k] : 0.0f);
                     y[i * 4 + k] = (mRelu && v < 0.0f) ? v * mSlope : v;
                 }
             }

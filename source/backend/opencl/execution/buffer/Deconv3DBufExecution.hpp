@@ -74,6 +74,12 @@ private:
     std::shared_ptr<cl::Buffer> mKernelBuffer;
     std::shared_ptr<cl::Buffer> mBiasBuffer;
 
+    // kernel == stride on NVIDIA tensor cores (conv_3d_tc_buf.cl, TC_DECONV_OC4),
+    // NC4HW4 in / out; used when mTcBN > 0
+    std::shared_ptr<KernelWrap> mKernelTC = nullptr;
+    std::shared_ptr<cl::Buffer> mKernelBuffer16;
+    int mTcBN = 0;
+
     std::shared_ptr<KernelWrap> mKernelNC4  = nullptr;
     std::shared_ptr<KernelWrap> mKernelNCHW = nullptr;
     uint32_t mMaxWGS_NC4  = 1;

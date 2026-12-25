@@ -15,7 +15,8 @@ class Convolution3DSizeComputer : public SizeComputer {
 public:
     virtual bool onComputeSize(const MNN::Op* op, const std::vector<Tensor*>& inputs,
                                const std::vector<Tensor*>& outputs) const override {
-        MNN_ASSERT(1 == inputs.size());
+        // (a second input: channels appended to the first, OpenCL only)
+        MNN_ASSERT(1 == inputs.size() || 2 == inputs.size());
         MNN_ASSERT(1 == outputs.size());
         
         auto layer        = op->main_as_Convolution3D()->common();

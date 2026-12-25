@@ -24,26 +24,31 @@ namespace MNN {
 
 extern const std::map<std::string, const char*> OpenCLProgramMap;
 static std::mutex gCLMutex;
-static std::weak_ptr<::cl::Context> globalContext;
+// the live context of each device (several GPUs may be in use at once)
+static std::vector<std::pair<cl_device_id, std::weak_ptr<::cl::Context>>> globalContexts;
 static std::mutex gCLContextMutex;
 // The shared context is reused only by runtimes on the same device: a context
 // holds one device here, so a queue for another GPU on it fails with
 // CL_INVALID_DEVICE (-33) and the session silently falls back to the CPU.
 static std::shared_ptr<::cl::Context> getGlobalContext(const cl::Device& device){
     std::lock_guard<std::mutex> lck(gCLContextMutex);
-    auto ctx = globalContext.lock();
-    if (ctx != nullptr) {
-        auto devices = ctx->getInfo<CL_CONTEXT_DEVICES>();
-        if (devices.size() != 1 || devices[0]() != device()) {
-            return nullptr;
+    for (auto& c : globalContexts) {
+        if (c.first == device()) {
+            return c.second.lock();
         }
     }
-    return ctx;
+    return nullptr;
 }
 
-static void setGlobalContext(std::shared_ptr<cl::Context> Context){
+static void setGlobalContext(const cl::Device& device, std::shared_ptr<cl::Context> Context){
     std::lock_guard<std::mutex> lck(gCLContextMutex);
-    globalContext = Context;
+    for (auto& c : globalContexts) {
+        if (c.first == device()) {
+            c.second = Context;
+            return;
+        }
+    }
+    globalContexts.emplace_back(device(), Context);
 }
 
 bool OpenCLRuntime::getDeviceSupportsExtension(const cl::Device &device, const char *extensionName) {
@@ -243,7 +248,7 @@ OpenCLRuntime::OpenCLRuntime(int platformSize, int platformId, int deviceId, voi
                     }else{
                         mContext = std::shared_ptr<cl::Context>(new cl::Context(std::vector<cl::Device>({*mFirstGPUDevicePtr}), nullptr, nullptr, nullptr, &res));
                     }
-                    setGlobalContext(mContext);
+                    setGlobalContext(*mFirstGPUDevicePtr, mContext);
                 }
             }
             MNN_CHECK_CL_SUCCESS(res, "context");

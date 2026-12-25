@@ -15,9 +15,39 @@ namespace MNN {
 
 class GeometryPooling3D : public GeometryComputer {
 public:
+    /* Average pooling by kernel == stride without padding (the skip connections of a residual
+     * U-Net) on a runtime with native 3D kernels (STATUS_NATIVE_CONV3D: OpenCL in buffer
+     * memory): Pool3DBufExecution instead of two layout copies and two 2D poolings */
+    static bool native(const Op* op, const std::vector<Tensor*>& inputs, const Context& context) {
+        auto p = op->main_as_Pool3D();
+        if (!context.mNativeConv3D || p->isGlobal() || p->type() != PoolType_AVEPOOL || inputs[0]->dimensions() != 5 ||
+            inputs[0]->length(0) != 1 || !p->kernels() || !p->strides() || !p->pads() ||
+            TensorUtils::getDescribe(inputs[0])->dimensionFormat != MNN_DATA_FORMAT_NC4HW4) {
+            return false;
+        }
+        for (int i = 0; i < 3; ++i) {
+            const int k = p->kernels()->Get(i);
+            if (k <= 0 || p->strides()->Get(i) != k || p->pads()->Get(i) != 0 || inputs[0]->length(i + 2) % k != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+    virtual bool onRecompute(const Op* op, const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                             Context& context, CommandBuffer& res) const override {
+        if (!native(op, inputs, context)) {
+            return false;
+        }
+        auto origin = GeometryComputer::search(op->type(), Runtime::Compiler_Origin);
+        return origin->onRecompute(op, inputs, outputs, context, res);
+    }
     virtual bool onCompute(const Op* op, const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs, Context& context, CommandBuffer& res) const override {
         MNN_ASSERT(1 == inputs.size());
         MNN_ASSERT(1 == outputs.size());
+        if (native(op, inputs, context)) {
+            auto origin = GeometryComputer::search(op->type(), Runtime::Compiler_Origin);
+            return origin->onCompute(op, inputs, outputs, context, res);
+        }
         auto input = inputs[0];
         auto output = outputs[0];
         auto isGlobal = op->main_as_Pool3D()->isGlobal();

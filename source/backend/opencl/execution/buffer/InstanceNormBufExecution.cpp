@@ -3,7 +3,7 @@
 //  MNN
 //
 //  One-input InstanceNorm (ONNX InstanceNormalization, converted with
-//  MNN_INSTANCENORM_NATIVE=1) on the NC4HW4 buffer layout: the statistics
+//  MNN_INSTANCENORM_NATIVE=1; an optional second input is a residual) on the NC4HW4 buffer layout: the statistics
 //  are computed here, with no reshape / layout change around the op. See
 //  instancenorm_buf.cl.
 //
@@ -59,7 +59,8 @@ public:
         }
         const int rows = cblocks * batch;
         const int kLocal = 256;
-        const int chunk4 = kLocal * 8;    // float4s per work-group (8 per work-item)
+        const int kPer   = 8;             // float4s per work-item
+        const int chunk4 = kLocal * kPer; // float4s per work-group
         const int chunks = UP_DIV(area, chunk4);
 
         const size_t statsBytes = static_cast<size_t>(rows) * chunks * 3 * 4 * sizeof(float);
@@ -73,9 +74,12 @@ public:
             mRowBytes = rowBytes;
         }
 
-        std::set<std::string> options = {"-DSPLIT_LOCAL=" + std::to_string(kLocal)};
+        std::set<std::string> options = {"-DSPLIT_LOCAL=" + std::to_string(kLocal), "-DPER_ITEM=" + std::to_string(kPer)};
         if (mRelu) {
             options.insert("-DRELU");
+        }
+        if (inputs.size() == 2) {
+            options.insert("-DRESIDUAL");
         }
         mUnits.resize(3);
         cl_int ret = CL_SUCCESS;
@@ -108,10 +112,9 @@ public:
         ret |= fin.kernel->get().setArg(idx++, *mGamma);
         ret |= fin.kernel->get().setArg(idx++, *mBeta);
         ret |= fin.kernel->get().setArg(idx++, chunks);
-        ret |= fin.kernel->get().setArg(idx++, rows);
         ret |= fin.kernel->get().setArg(idx++, batch);
         ret |= fin.kernel->get().setArg(idx++, mEpsilon);
-        std::vector<uint32_t> gws1 = {static_cast<uint32_t>(ROUND_UP(rows, 64)), 1};
+        std::vector<uint32_t> gws1 = {static_cast<uint32_t>(rows * 64), 1};
         std::vector<uint32_t> lws1 = {64, 1};
         mOpenCLBackend->recordKernel2d(fin.kernel, gws1, lws1);
         fin.globalWorkSize = {gws1[0], gws1[1]};
@@ -131,6 +134,9 @@ public:
         ret |= norm.kernel->get().setArg(idx++, *mRow);
         ret |= norm.kernel->get().setArg(idx++, area);
         ret |= norm.kernel->get().setArg(idx++, mSlope);
+        if (inputs.size() == 2) {
+            ret |= norm.kernel->get().setArg(idx++, openCLBuffer(inputs[1]));
+        }
         MNN_CHECK_CL_SUCCESS(ret, "setArg InstanceNormBufExecution");
         std::vector<uint32_t> gws2 = {static_cast<uint32_t>(ROUND_UP(area, 256)), g1};
         std::vector<uint32_t> lws2 = {256, 1};
@@ -154,10 +160,16 @@ public:
     virtual ~InstanceNormBufCreator() = default;
     virtual Execution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                 const MNN::Op* op, Backend* backend) const override {
-        // only the one-input form (statistics computed by the op) on NC4HW4
-        if (inputs.size() != 1 || op->main_as_BatchNorm() == nullptr ||
-            TensorUtils::getDescribe(inputs[0])->dimensionFormat != MNN_DATA_FORMAT_NC4HW4) {
+        // only the form whose statistics are computed by the op, on NC4HW4: x, and
+        // optionally a residual of the same shape (added before the fused ReLU)
+        if (inputs.empty() || inputs.size() > 2 || op->main_as_BatchNorm() == nullptr) {
             return nullptr;
+        }
+        for (auto t : inputs) {
+            if (TensorUtils::getDescribe(t)->dimensionFormat != MNN_DATA_FORMAT_NC4HW4 ||
+                t->elementSize() != inputs[0]->elementSize()) {
+                return nullptr;
+            }
         }
         OPENCL_CREATOR_CHECK(new InstanceNormBufExecution(op, backend));
     }

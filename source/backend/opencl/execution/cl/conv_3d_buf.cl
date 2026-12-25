@@ -596,3 +596,15 @@ __kernel void conv_3d_buf_opt(__private const int global_size_dim0,
         }
     }
 }
+
+/* two NC4DHW4 tensors, one behind the other along the channel blocks: the
+ * input of a two-input Conv3D for the kernels above, which read one buffer */
+__kernel void conv_3d_concat(__global const FLOAT4* restrict in0,
+                             __global const FLOAT4* restrict in1,
+                             __global FLOAT4* restrict out,
+                             __private const int n0,
+                             __private const int n1) {
+    const int i = get_global_id(0);
+    if (i >= n0 + n1) return;
+    out[i] = i < n0 ? in0[i] : in1[i - n0];
+}

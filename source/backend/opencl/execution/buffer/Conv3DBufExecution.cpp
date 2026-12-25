@@ -13,6 +13,7 @@
 
 #include "backend/opencl/execution/buffer/Conv3DBufExecution.hpp"
 #include "backend/opencl/execution/buffer/HalfRne.hpp"
+#include "backend/opencl/execution/buffer/Conv3DTcCommon.hpp"
 #include "core/Macro.h"
 #include "core/Conv3DWeight.hpp"
 #include "core/TensorUtils.hpp"
@@ -57,34 +58,6 @@ static inline uint16_t float_to_half(float f) {
     return static_cast<uint16_t>(sgn | (e << 10) | (m >> 13));
 }
 
-/* f(oc) for oc in [0, n), split over threads in contiguous chunks of 64
- * output channels (whole cache lines of both packed layouts per thread).
- * The packing loops below run once per layer at session creation and are
- * otherwise single-threaded over ~140M weights for SIAM. */
-template <typename F>
-static void conv3d_parallel_for(int n, const F& f) {
-    const int hw = static_cast<int>(std::thread::hardware_concurrency());
-    const int chunk = std::max(64, ((n + std::max(1, std::min(hw, 16)) - 1) / std::max(1, std::min(hw, 16)) + 63) / 64 * 64);
-    const int nt = (n + chunk - 1) / chunk;
-    if (nt <= 1) {
-        for (int i = 0; i < n; ++i) {
-            f(i);
-        }
-        return;
-    }
-    std::vector<std::thread> pool;
-    for (int t = 0; t < nt; ++t) {
-        pool.emplace_back([&f, t, chunk, n]() {
-            for (int i = t * chunk; i < std::min(n, (t + 1) * chunk); ++i) {
-                f(i);
-            }
-        });
-    }
-    for (auto& th : pool) {
-        th.join();
-    }
-}
-
 Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
                                        const std::vector<Tensor*>& outputs,
                                        const MNN::Op* op,
@@ -112,7 +85,10 @@ Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
     mOutputChannels = common->outputCount();
     mInputChannels  = common->inputCount();
 
-    if (mInputChannels == 0 && !inputs.empty()) {
+    if (inputs.size() == 2) {
+        mSplit = inputs[0]->length(1);
+        mInputChannels = mSplit + inputs[1]->length(1);
+    } else if (mInputChannels == 0 && !inputs.empty()) {
         mInputChannels = inputs[0]->length(1);
     }
 
@@ -128,22 +104,161 @@ Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
     const int Kh        = mKernelH;
     const int Kw        = mKernelW;
 
-    std::vector<float> w_storage;   /* fp16-stored weights, expanded */
-    const float* w_host = conv3dWeight(conv3d, w_storage);
-    if (w_host == nullptr) {
+    /* fp16-stored weights are read as they are by the tensor-core packing and
+     * expanded to fp32 only if some other kernel needs them */
+    size_t n_half = 0;
+    const uint8_t* w_half = conv3dWeightHalf(conv3d, &n_half);
+    std::vector<float> w_storage;
+    const float* w_host = (w_half != nullptr) ? nullptr : conv3dWeight(conv3d, w_storage);
+    if (w_host == nullptr && w_half == nullptr) {
         mValid = false;
         return;
     }
     const float* b_host = conv3d->bias() ? conv3d->bias()->data() : nullptr;
+    const int Kvol = Kd * Kh * Kw;
+    const auto half_at = [&](size_t src) {
+        if (w_half != nullptr) {   /* stored fp16: the same bits rounding would give */
+            uint16_t h;
+            ::memcpy(&h, w_half + 2 * src, 2);
+            return h;
+        }
+        return float_to_half_rne(w_host[src]);
+    };
+
+    /* Tensor-core path: NVIDIA sm_70+ (the runtime reports the compute
+     * capability only for NVIDIA devices), fp32 buffers, Cin % 32 == 0 or
+     * Cin >= 8 (zero-padded), Cout % 32 == 0. MNN_CONV3D_TC=0 disables it. A
+     * kernel that fails to build leaves mTcBN = 0 and the fp32 kernels in use. */
+    const int nvsm = runtime->getNvComputeCapability();
+    const bool tc_ok = conv3dTcEnabled() && nvsm >= 70 && Cout % 32 == 0 &&
+                       mOpenCLBackend->getPrecision() != BackendConfig::Precision_Low;
+    const int BN = (Cout % 64 == 0) ? 64 : 32, BK = 32;
+    const std::set<std::string> tcBase = {"-DMNN_NV_SM=" + std::to_string(nvsm), "-DBN=" + std::to_string(BN)};
+    const auto upload16 = [&](const uint16_t* w16, size_t n16, std::shared_ptr<cl::Buffer>& buf) {
+        buf.reset(new cl::Buffer(runtime->context(), CL_MEM_READ_WRITE, n16 * 2));
+        cl_int err = runtime->commandQueue().enqueueWriteBuffer(*buf, CL_TRUE, 0, n16 * 2, w16);
+        if (err != CL_SUCCESS) {
+            buf.reset();
+        }
+        return err == CL_SUCCESS;
+    };
+    if (tc_ok && (Cin % BK == 0 || Cin >= 8)) {
+        std::set<std::string> tcOptions = tcBase;
+        if (Cin % BK != 0) {
+            tcOptions.insert("-DTC_PAD_CIN");
+        }
+        if (mSplit > 0 && mSplit % BK == 0) {
+            mTcSplit = true;
+            tcOptions.insert("-DTC_IN2=" + std::to_string(mSplit / 4));
+        }
+        mKernelTC = runtime->buildKernel("conv_3d_tc_buf", "conv_3d_buf_tc", tcOptions,
+                                         mOpenCLBackend->getPrecision());
+        /* the same kernel reading a planar NCHW input in place (the network's
+         * first convolution, see use_nchw_kernel in onEncode) */
+        std::set<std::string> nchwOptions = tcBase;
+        nchwOptions.insert("-DTC_NCHW_IN");
+        mKernelTCNchw = runtime->buildKernel("conv_3d_tc_buf", "conv_3d_buf_tc", nchwOptions,
+                                             mOpenCLBackend->getPrecision());
+        if (mKernelTC != nullptr && mKernelTCNchw != nullptr) {
+            /* Cin not a multiple of BK (e.g. a cascade stage's 9 input
+             * channels): zero-padded weights; the kernel reads the missing
+             * input channel blocks as 0. Not for Cin < 8, where the padding
+             * would cost more than the fp32 kernel. */
+            const size_t n16 = static_cast<size_t>(Cout) * UP_DIV(Cin, BK) * BK * Kvol;
+            /* kept from layer to layer: fresh pages for each would cost more than the packing */
+            static thread_local std::unique_ptr<uint16_t[]> w16;
+            static thread_local size_t w16Size = 0;
+            if (w16Size < n16) {
+                w16.reset(new uint16_t[n16]);
+                w16Size = n16;
+            }
+            if (w_half != nullptr) {
+                conv3d_pack16(w16.get(), Cout, Cin, Kvol, BN, BK, [w_half](size_t i) {
+                    uint16_t h;
+                    ::memcpy(&h, w_half + 2 * i, 2);
+                    return h;
+                });
+            } else {
+                conv3d_pack16(w16.get(), Cout, Cin, Kvol, BN, BK, half_at);
+            }
+            if (upload16(w16.get(), n16, mKernelBuffer16)) {
+                mTcBN = BN;
+            }
+            mHaloOk = mTcBN > 0 && Cin % BK == 0 && Kd == 3 && Kh == 3 && Kw == 3 && (mSplit == 0 || mTcSplit) &&
+                      conv3dHaloEnabled(nvsm);
+        }
+    }
+    if (tc_ok && Cin < BK) {
+        /* few input channels read from an NCHW tensor: K = (kernel position,
+         * channel) packed densely (TC_FLAT_CIN) */
+        std::set<std::string> flatOptions = tcBase;
+        flatOptions.insert("-DTC_FLAT_CIN=" + std::to_string(Cin));
+        flatOptions.insert("-DTC_KH=" + std::to_string(Kh));
+        flatOptions.insert("-DTC_KW=" + std::to_string(Kw));
+        mKernelTCFlat = runtime->buildKernel("conv_3d_tc_buf", "conv_3d_buf_tc", flatOptions,
+                                             mOpenCLBackend->getPrecision());
+        if (mKernelTCFlat != nullptr) {
+            const int steps = UP_DIV(Cin * Kvol, BK);
+            std::vector<uint16_t> w16(static_cast<size_t>(Cout) * steps * BK, 0);
+            for (int oc = 0; oc < Cout; ++oc) {
+                for (int e = 0; e < Cin * Kvol; ++e) {
+                    w16[(static_cast<size_t>(oc / BN) * steps * BK + e) * BN + oc % BN] =
+                        half_at((static_cast<size_t>(oc) * Cin + e % Cin) * Kvol + e / Cin);
+                }
+            }
+            if (!upload16(w16.data(), w16.size(), mKernelBufferFlat)) {
+                mKernelTCFlat = nullptr;
+            }
+        }
+    }
+
+    const size_t fbytes = (mOpenCLBackend->getPrecision() == BackendConfig::Precision_Low) ? sizeof(uint16_t) : sizeof(float);
+
+    /* ----- Bias buffer (same device-only-no-ALLOC_HOST_PTR pattern). */
+    const size_t bias_count = static_cast<size_t>(Cout_blk) * 4;
+    std::vector<uint8_t> host_bias(bias_count * fbytes, 0);
+
+    if (mOpenCLBackend->getPrecision() == BackendConfig::Precision_Low) {
+        auto* dst = reinterpret_cast<uint16_t*>(host_bias.data());
+        for (int c = 0; c < Cout; ++c) {
+            dst[c] = float_to_half(b_host ? b_host[c] : 0.0f);
+        }
+    } else {
+        auto* dst = reinterpret_cast<float*>(host_bias.data());
+        for (int c = 0; c < Cout; ++c) {
+            dst[c] = b_host ? b_host[c] : 0.0f;
+        }
+    }
+
+    mBiasBuffer.reset(new cl::Buffer(
+        runtime->context(), CL_MEM_READ_WRITE,
+        bias_count * fbytes));
+    {
+        cl_int err = runtime->commandQueue().enqueueWriteBuffer(
+            *mBiasBuffer, CL_TRUE, 0, bias_count * fbytes, host_bias.data());
+        MNN_CHECK_CL_SUCCESS(err, "write Conv3D bias buffer");
+    }
+
+    if (mTcBN > 0) {
+        /* every layout this op can be given has a tensor-core kernel: the
+         * fp32 copy of the weights (twice the model's size for a 3D U-Net,
+         * in host time and VRAM) and its kernels are not needed */
+        unit.kernel = mKernelTC;
+        return;
+    }
+    if (w_host == nullptr) {
+        w_host = conv3dWeight(conv3d, w_storage);
+        if (w_host == nullptr) {
+            mValid = false;
+            return;
+        }
+    }
 
     /* ----- Pack weights from [Cout, Cin, Kd, Kh, Kw] -> ---------------
      *       [Cout_blk, Kd, Kh, Kw, Cin_blk, 4_cin, 4_cout]
      * Padding rows where the original Cin/Cout aren't multiples of 4
      * are zero-initialised so the kernel can ignore boundaries. */
     const size_t packed_count = static_cast<size_t>(Cout_blk) * 4 * Kd * Kh * Kw * Cin_blk * 4;
-    const size_t fbytes       = (mOpenCLBackend->getPrecision() == BackendConfig::Precision_Low)
-                                ? sizeof(uint16_t)
-                                : sizeof(float);
 
     /* Allocate device-side weight buffer (no CL_MEM_ALLOC_HOST_PTR;
      * NVIDIA's OpenCL appears to mishandle host-mapped CL_MEM_READ_ONLY
@@ -156,8 +271,6 @@ Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
     std::vector<uint8_t> host_packed(packed_count * fbytes, 0);
 
     {
-        const int Kvol = Kd * Kh * Kw;
-
         conv3d_parallel_for(Cout, [&](int oc) {
             for (int ic = 0; ic < Cin; ++ic) {
                 for (int kdi = 0; kdi < Kd; ++kdi) {
@@ -201,31 +314,6 @@ Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
         MNN_CHECK_CL_SUCCESS(err, "write Conv3D weight buffer");
     }
 
-    /* ----- Bias buffer (same device-only-no-ALLOC_HOST_PTR pattern). */
-    const size_t bias_count = static_cast<size_t>(Cout_blk) * 4;
-    std::vector<uint8_t> host_bias(bias_count * fbytes, 0);
-
-    if (mOpenCLBackend->getPrecision() == BackendConfig::Precision_Low) {
-        auto* dst = reinterpret_cast<uint16_t*>(host_bias.data());
-        for (int c = 0; c < Cout; ++c) {
-            dst[c] = float_to_half(b_host ? b_host[c] : 0.0f);
-        }
-    } else {
-        auto* dst = reinterpret_cast<float*>(host_bias.data());
-        for (int c = 0; c < Cout; ++c) {
-            dst[c] = b_host ? b_host[c] : 0.0f;
-        }
-    }
-
-    mBiasBuffer.reset(new cl::Buffer(
-        runtime->context(), CL_MEM_READ_WRITE,
-        bias_count * fbytes));
-    {
-        cl_int err = runtime->commandQueue().enqueueWriteBuffer(
-            *mBiasBuffer, CL_TRUE, 0, bias_count * fbytes, host_bias.data());
-        MNN_CHECK_CL_SUCCESS(err, "write Conv3D bias buffer");
-    }
-
     /* Build BOTH kernel variants at ctor; per-encode we pick which to
      * launch based on whether the input layout is NC4HW4 (default) or
      * NCHW (when reading directly from a MEMORY_VIRTUAL Region's
@@ -258,81 +346,85 @@ Conv3DBufExecution::Conv3DBufExecution(const std::vector<Tensor*>& inputs,
         mOpt[i].maxWGS = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(mOpt[i].kernel));
     }
 
-    /* unit.kernel will be assigned per-encode. */
-    /* Tensor-core path: NVIDIA sm_70+ (the runtime reports the compute
-     * capability only for NVIDIA devices), fp32 buffers, Cin % 32 == 0 or
-     * Cin >= 8 (zero-padded), Cout % 32 == 0. MNN_CONV3D_TC=0 disables it. A kernel that fails to
-     * build leaves mTcBN = 0 and the fp32 kernels in use. */
-    static int s_tc = -1;
-    if (s_tc < 0) {
-        const char* e = std::getenv("MNN_CONV3D_TC");
-        s_tc = (e && e[0] == '0') ? 0 : 1;
-    }
-    const int nvsm = runtime->getNvComputeCapability();
-    if (s_tc && nvsm >= 70 && mOpenCLBackend->getPrecision() != BackendConfig::Precision_Low &&
-        (Cin % 32 == 0 || Cin >= 8) && Cout % 32 == 0) {
-        const int BN = (Cout % 64 == 0) ? 64 : 32, BK = 32;
-        std::set<std::string> tcOptions = {"-DMNN_NV_SM=" + std::to_string(nvsm), "-DBN=" + std::to_string(BN)};
-        if (Cin % BK != 0) {
-            tcOptions.insert("-DTC_PAD_CIN");
-        }
-        mKernelTC = runtime->buildKernel("conv_3d_tc_buf", "conv_3d_buf_tc", tcOptions,
-                                         mOpenCLBackend->getPrecision());
-        /* the same kernel reading a planar NCHW input in place (the network's
-         * first convolution, see use_nchw_kernel in onEncode) */
-        std::set<std::string> nchwOptions = tcOptions;
-        nchwOptions.erase("-DTC_PAD_CIN");
-        nchwOptions.insert("-DTC_NCHW_IN");
-        mKernelTCNchw = runtime->buildKernel("conv_3d_tc_buf", "conv_3d_buf_tc", nchwOptions,
-                                             mOpenCLBackend->getPrecision());
-        if (mKernelTC != nullptr) {
-            /* Cin not a multiple of BK (e.g. a cascade stage's 9 input
-             * channels): zero-padded weights; the kernel reads the missing
-             * input channel blocks as 0. Not for Cin < 8, where the padding
-             * would cost more than the fp32 kernel. */
-            const int Kvol = Kd * Kh * Kw, csteps = UP_DIV(Cin, BK);
-            size_t n_half = 0;
-            const uint8_t* w_half = conv3dWeightHalf(conv3d, &n_half);
-            std::vector<uint16_t> w16(static_cast<size_t>(Cout) * csteps * BK * Kvol, 0);
-            conv3d_parallel_for(Cout, [&](int oc) {
-                for (int ic = 0; ic < Cin; ++ic) {
-                    for (int k = 0; k < Kvol; ++k) {
-                        const size_t step = static_cast<size_t>(oc / BN) * csteps * Kvol +
-                                            static_cast<size_t>(ic / BK) * Kvol + k;
-                        const size_t src = (static_cast<size_t>(oc) * Cin + ic) * Kvol + k;
-                        uint16_t h;
-                        if (w_half != nullptr) {   /* stored fp16: the same bits rounding would give */
-                            ::memcpy(&h, w_half + 2 * src, 2);
-                        } else {
-                            h = float_to_half_rne(w_host[src]);
-                        }
-                        w16[(step * BK + ic % BK) * BN + oc % BN] = h;
-                    }
-                }
-            });
-            mKernelBuffer16.reset(new cl::Buffer(runtime->context(), CL_MEM_READ_WRITE, w16.size() * 2));
-            cl_int err = runtime->commandQueue().enqueueWriteBuffer(*mKernelBuffer16, CL_TRUE, 0, w16.size() * 2,
-                                                                    w16.data());
-            if (err == CL_SUCCESS) {
-                mTcBN = BN;
-            } else {
-                mKernelBuffer16.reset();
-            }
-        }
-    }
-
     unit.kernel = mKernelNC4;  /* default; onEncode may swap */
     mMaxWorkGroupSize = mMaxWGS_NC4;
 }
 
+bool Conv3DBufExecution::haloKernel(int D, int H, int W) {
+    mKernelTCHalo = nullptr;
+    const bool stride1 = mStrideD == 1 && mStrideH == 1 && mStrideW == 1;
+    const bool stride2 = mStrideD == 2 && mStrideH == 2 && mStrideW == 2;
+    if (!mHaloOk || (!stride1 && !stride2)) {
+        return false;
+    }
+    auto runtime = mOpenCLBackend->getOpenCLRuntime();
+    std::set<std::string> options = {"-DMNN_NV_SM=" + std::to_string(runtime->getNvComputeCapability()),
+                                     "-DBN=" + std::to_string(mTcBN)};
+    const auto def = [&options](const char* name, int v) {
+        options.insert(std::string("-D") + name + "=" + std::to_string(v));
+    };
+    if (mTcSplit) {
+        def("TC_IN2", mSplit / 4);
+    }
+    const char* name = "conv_3d_buf_tc_halo";
+    uint32_t groups = 0, nsplit = 1, nt = 0;
+    /* sizes from a sweep of the SIAM shapes on a TITAN V */
+    if (W >= 16) {
+        int ty, tz, nwm;
+        if (stride2) {
+            if (W < 32 || mTcBN != 64) {
+                return false;
+            }
+            ty = 1, tz = 1, nwm = 1;
+            def("SX", 2);
+            def("SY", 2);
+            def("SZ", 2);
+        } else if (mTcBN == 32) {
+            ty = 4, tz = 2, nwm = 4;
+        } else {
+            ty = 2, tz = 2, nwm = 1;
+        }
+        def("TY", ty);
+        def("TZ", tz);
+        def("NWM", nwm);
+        nt = 32 * nwm * 2;
+        groups = UP_DIV(W, 16) * UP_DIV(H, ty) * UP_DIV(D, tz);
+    } else {
+        /* a few hundred voxels: slabs of two padded slices */
+        const int tz = 2, nsp = 4, fm = 2, hx = W + 2, hy = H + 2;
+        const int span = ((tz - 1) * hy + H - 1) * hx + W, nwm = UP_DIV(span, 16 * fm);
+        const int rows = 16 * fm * nwm + 2 * (hx * hy + hx + 1);
+        if (!stride1 || mTcBN != 64 || D * H * W > 768 || rows * 80 > 48 * 1024) {
+            return false;
+        }
+        options.insert("-DTC_SLAB");
+        def("SH", H);
+        def("SW", W);
+        def("TZ", tz);
+        def("NSP", nsp);
+        def("FM", fm);
+        def("QK", 3);
+        name = "conv_3d_buf_tc_slab";
+        nt = 32 * nwm;
+        nsplit = nsp;
+        groups = UP_DIV(D, tz);
+    }
+    mKernelTCHalo = runtime->buildKernel("conv_3d_tc_halo_buf", name, options, mOpenCLBackend->getPrecision());
+    if (mKernelTCHalo == nullptr) {
+        return false;
+    }
+    mGWS = {groups * nt, static_cast<uint32_t>(mOutputChannels / mTcBN) * nsplit, 1};
+    mLWS = {nt, 1, 1};
+    return true;
+}
+
 ErrorCode Conv3DBufExecution::onEncode(const std::vector<Tensor*>& inputs,
                                        const std::vector<Tensor*>& outputs) {
-    auto& unit  = mUnits[0];
     Tensor* in  = inputs[0];
     Tensor* out = outputs[0];
     auto runtime = mOpenCLBackend->getOpenCLRuntime();
 
-    const int Cin     = in->length(1);
+    const int Cin     = mSplit > 0 ? mInputChannels : in->length(1);
     const int Din     = in->length(2);
     const int Hin     = in->length(3);
     const int Win     = in->length(4);
@@ -342,6 +434,42 @@ ErrorCode Conv3DBufExecution::onEncode(const std::vector<Tensor*>& inputs,
     const int Wout    = out->length(4);
     const int Cinblk  = up_div(Cin, 4);
     const int Coutblk = up_div(Cout, 4);
+
+    if (mSplit > 0) {
+        for (auto t : inputs) {
+            if (TensorUtils::getDescribe(t)->dimensionFormat != MNN_DATA_FORMAT_NC4HW4 || mSplit % 4 != 0) {
+                return NOT_SUPPORT;
+            }
+        }
+    }
+    mConcat = nullptr;
+    if (mSplit > 0 && !(mTcBN > 0 && mTcSplit)) {
+        /* no kernel for two buffers: put them together first */
+        mConcat.reset(Tensor::createDevice<float>({1, Cin, Din, Hin, Win}, Tensor::CAFFE_C4));
+        if (!mOpenCLBackend->onAcquireBuffer(mConcat.get(), Backend::DYNAMIC)) {
+            return OUT_OF_MEMORY;
+        }
+        mOpenCLBackend->onReleaseBuffer(mConcat.get(), Backend::DYNAMIC);
+        mUnits.resize(2);
+        auto& cat = mUnits[0];
+        cat.kernel = runtime->buildKernel("conv_3d_buf", "conv_3d_concat", {}, mOpenCLBackend->getPrecision());
+        OPENCL_CHECK_KERNEL(cat.kernel);
+        const int area = Din * Hin * Win, n0 = mSplit / 4 * area, n1 = (Cinblk - mSplit / 4) * area;
+        uint32_t idx = 0;
+        cl_int ret = CL_SUCCESS;
+        ret |= cat.kernel->get().setArg(idx++, openCLBuffer(inputs[0]));
+        ret |= cat.kernel->get().setArg(idx++, openCLBuffer(inputs[1]));
+        ret |= cat.kernel->get().setArg(idx++, openCLBuffer(mConcat.get()));
+        ret |= cat.kernel->get().setArg(idx++, n0);
+        ret |= cat.kernel->get().setArg(idx++, n1);
+        MNN_CHECK_CL_SUCCESS(ret, "setArg conv_3d_concat");
+        std::vector<uint32_t> gws = {static_cast<uint32_t>(ROUND_UP(n0 + n1, 64)), 1}, lws = {64, 1};
+        mOpenCLBackend->recordKernel2d(cat.kernel, gws, lws);
+        cat.globalWorkSize = {gws[0], gws[1]};
+        cat.localWorkSize  = {lws[0], lws[1]};
+        in = mConcat.get();
+    }
+    auto& unit = mUnits.back();
 
     /* Default GWS for the single-output kernel. The tiled kernel below
      * halves dim0/dim1 if selected. */
@@ -399,14 +527,16 @@ ErrorCode Conv3DBufExecution::onEncode(const std::vector<Tensor*>& inputs,
         const char* e = std::getenv("MNN_CONV3D_LEGACY");
         s_legacy = (e && e[0] == '1') ? 1 : 0;
     }
-    if (mTcBN > 0 && (!use_nchw_kernel || mKernelTCNchw != nullptr)) {
-        const int BM = 128, NT = 256;
+    const bool flat = use_nchw_kernel && mKernelTCFlat != nullptr;
+    if (mTcBN > 0 || flat) {
+        const int BM = 128, NT = 256, BN = (Cout % 64 == 0) ? 64 : 32;
         const long vox = static_cast<long>(Dout) * Hout * Wout;
-        unit.kernel = use_nchw_kernel ? mKernelTCNchw : mKernelTC;
+        const bool halo = !use_nchw_kernel && mTcBN > 0 && haloKernel(Dout, Hout, Wout);
+        unit.kernel = flat ? mKernelTCFlat : (use_nchw_kernel ? mKernelTCNchw : (halo ? mKernelTCHalo : mKernelTC));
         uint32_t idx = 0;
         cl_int ret = CL_SUCCESS;
         ret |= unit.kernel->get().setArg(idx++, openCLBuffer(use_nchw_kernel ? read_from : in));
-        ret |= unit.kernel->get().setArg(idx++, *mKernelBuffer16);
+        ret |= unit.kernel->get().setArg(idx++, flat ? *mKernelBufferFlat : *mKernelBuffer16);
         ret |= unit.kernel->get().setArg(idx++, *mBiasBuffer);
         ret |= unit.kernel->get().setArg(idx++, openCLBuffer(out));
         const int iargs[] = {use_nchw_kernel ? Cin : Cinblk, Din, Hin, Win, Dout, Hout, Wout, mKernelD, mKernelH, mKernelW,
@@ -414,9 +544,14 @@ ErrorCode Conv3DBufExecution::onEncode(const std::vector<Tensor*>& inputs,
         for (int v : iargs) {
             ret |= unit.kernel->get().setArg(idx++, v);
         }
+        if (mTcSplit) {
+            ret |= unit.kernel->get().setArg(idx++, openCLBuffer(inputs[1]));
+        }
         MNN_CHECK_CL_SUCCESS(ret, "setArg Conv3DBufExecution tc");
-        mGWS = {static_cast<uint32_t>(UP_DIV(vox, BM) * NT), static_cast<uint32_t>(Cout / mTcBN), 1};
-        mLWS = {static_cast<uint32_t>(NT), 1, 1};
+        if (!halo) {
+            mGWS = {static_cast<uint32_t>(UP_DIV(vox, BM) * NT), static_cast<uint32_t>(Cout / BN), 1};
+            mLWS = {static_cast<uint32_t>(NT), 1, 1};
+        }
         mOpenCLBackend->recordKernel3d(unit.kernel, mGWS, mLWS);
         unit.globalWorkSize = {mGWS[0], mGWS[1], mGWS[2]};
         unit.localWorkSize  = {mLWS[0], mLWS[1], mLWS[2]};

@@ -8,6 +8,7 @@
 #ifndef MNN_OPENCL_BUFFER_CLOSED
 
 #include "backend/opencl/execution/buffer/Deconv3DBufExecution.hpp"
+#include "backend/opencl/execution/buffer/Conv3DTcCommon.hpp"
 #include "core/Macro.h"
 #include "core/Conv3DWeight.hpp"
 #include "core/TensorUtils.hpp"
@@ -185,6 +186,40 @@ Deconv3DBufExecution::Deconv3DBufExecution(const std::vector<Tensor*>& inputs,
         MNN_CHECK_CL_SUCCESS(err, "write Deconv3D bias buffer");
     }
 
+    /* Kernel == stride, no padding (nnU-Net's upsampling): each output voxel
+     * has one source voxel, so the op is a matrix product of the input voxels
+     * with Kvol * Cout columns. NVIDIA sm_70+: on the tensor cores, NC4HW4. */
+    const int nvsm = runtime->getNvComputeCapability(), Kvol = Kd * Kh * Kw, N = Kvol * Cout;
+    if (conv3dTcEnabled() && nvsm >= 70 && mOpenCLBackend->getPrecision() != BackendConfig::Precision_Low &&
+        Kd == mStrideD && Kh == mStrideH && Kw == mStrideW && mPadD == 0 && mPadH == 0 && mPadW == 0 &&
+        Cin % 32 == 0 && Cout % 4 == 0 && N % 32 == 0) {
+        const int BN = (N % 64 == 0) ? 64 : 32, BK = 32, csteps = Cin / BK;
+        const std::set<std::string> tcOptions = {
+            "-DMNN_NV_SM=" + std::to_string(nvsm), "-DBN=" + std::to_string(BN),
+            "-DTC_DECONV_OC4=" + std::to_string(Cout / 4), "-DTC_SD=" + std::to_string(Kd),
+            "-DTC_SH=" + std::to_string(Kh), "-DTC_SW=" + std::to_string(Kw)};
+        mKernelTC = runtime->buildKernel("conv_3d_tc_buf", "conv_3d_buf_tc", tcOptions,
+                                         mOpenCLBackend->getPrecision());
+        if (mKernelTC != nullptr) {
+            std::vector<uint16_t> w16(static_cast<size_t>(N) * Cin, 0);   /* [N/BN][Cin/BK][BK][BN] */
+            conv3d_parallel_for(N, [&](int n) {
+                const int k = n / Cout, oc = n % Cout;
+                for (int ic = 0; ic < Cin; ++ic) {
+                    const size_t row = (static_cast<size_t>(n / BN) * csteps + ic / BK) * BK + ic % BK;
+                    w16[row * BN + n % BN] = float_to_half_rne(w_host[(static_cast<size_t>(ic) * Cout + oc) * Kvol + k]);
+                }
+            });
+            mKernelBuffer16.reset(new cl::Buffer(runtime->context(), CL_MEM_READ_WRITE, w16.size() * 2));
+            cl_int err = runtime->commandQueue().enqueueWriteBuffer(*mKernelBuffer16, CL_TRUE, 0, w16.size() * 2,
+                                                                    w16.data());
+            if (err == CL_SUCCESS) {
+                mTcBN = BN;
+            } else {
+                mKernelBuffer16.reset();
+            }
+        }
+    }
+
     std::set<std::string> buildOptions;
     mKernelNC4 = runtime->buildKernel("deconv_3d_buf", "deconv_3d_buf_nc4dhw4",
                                       buildOptions, mOpenCLBackend->getPrecision());
@@ -231,6 +266,30 @@ ErrorCode Deconv3DBufExecution::onEncode(const std::vector<Tensor*>& inputs,
      * producer can differ across the network. */
     const auto in_fmt = TensorUtils::getDescribe(in)->dimensionFormat;
     const bool use_nchw_kernel = (in_fmt != MNN_DATA_FORMAT_NC4HW4);
+
+    if (mTcBN > 0 && !use_nchw_kernel && Dout == Din * mStrideD && Hout == Hin * mStrideH && Wout == Win * mStrideW) {
+        const int BM = 128, NT = 256;
+        const long vox = static_cast<long>(Din) * Hin * Win;
+        unit.kernel = mKernelTC;
+        uint32_t idx = 0;
+        cl_int ret = CL_SUCCESS;
+        ret |= unit.kernel->get().setArg(idx++, openCLBuffer(in));
+        ret |= unit.kernel->get().setArg(idx++, *mKernelBuffer16);
+        ret |= unit.kernel->get().setArg(idx++, *mBiasBuffer);
+        ret |= unit.kernel->get().setArg(idx++, openCLBuffer(out));
+        const int iargs[] = {Cinblk, Din, Hin, Win, Din, Hin, Win, 1, 1, 1, 1, 1, 1, 0, 0, 0};
+        for (int v : iargs) {
+            ret |= unit.kernel->get().setArg(idx++, v);
+        }
+        MNN_CHECK_CL_SUCCESS(ret, "setArg Deconv3DBufExecution tc");
+        mGWS = {static_cast<uint32_t>(UP_DIV(vox, BM) * NT),
+                static_cast<uint32_t>(Cout * mKernelD * mKernelH * mKernelW / mTcBN), 1};
+        mLWS = {static_cast<uint32_t>(NT), 1, 1};
+        mOpenCLBackend->recordKernel3d(unit.kernel, mGWS, mLWS);
+        unit.globalWorkSize = {mGWS[0], mGWS[1], mGWS[2]};
+        unit.localWorkSize  = {mLWS[0], mLWS[1], mLWS[2]};
+        return NO_ERROR;
+    }
 
     if (use_nchw_kernel) {
         unit.kernel = mKernelNCHW;

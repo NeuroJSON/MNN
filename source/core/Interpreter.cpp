@@ -113,6 +113,16 @@ Interpreter* Interpreter::createFromBuffer(const void* buffer, size_t size) {
     return createFromBufferInternal(net, true);
 }
 
+Interpreter* Interpreter::createFromOwnedBuffer(void* buffer, size_t size) {
+    if (nullptr == buffer || 0 == size) {
+        MNN_PRINT("Buffer is null for create interpreter\n");
+        return nullptr;
+    }
+    auto net = new Content;
+    net->buffer.set((uint8_t*)buffer, (int)size);
+    return createFromBufferInternal(net, true);
+}
+
 Interpreter* Interpreter::createFromBufferInternal(Content* net, bool enforceAuth) {
     if (nullptr == net) {
         MNN_PRINT("Buffer is null for create interpreter\n");
@@ -120,6 +130,7 @@ Interpreter* Interpreter::createFromBufferInternal(Content* net, bool enforceAut
     }
     auto valid = OpCommonUtils::checkNet(net->buffer.get(), net->buffer.size());
     if (!valid) {
+        delete net;
         return nullptr;
     }
     net->net = GetNet(net->buffer.get());

@@ -139,7 +139,13 @@ extern const char* deconv_3d_buf;
 extern const char* winogradTransformSource2_5_1;
 extern const char* raster;
 #ifndef MNN_OPENCL_BUFFER_CLOSED
+extern const char* pool3d_buf;
+#endif
+#ifndef MNN_OPENCL_BUFFER_CLOSED
 extern const char* binary_buf;
+#endif
+#ifndef MNN_OPENCL_BUFFER_CLOSED
+extern const char* conv_3d_tc_halo_buf;
 #endif
 extern const char* layernorm;
 #ifndef MNN_OPENCL_BUFFER_CLOSED
@@ -333,7 +339,13 @@ const std::map<std::string, const char*> OpenCLProgramMap =
   { "winogradTransformSource2_5_1", winogradTransformSource2_5_1 },
   { "raster", raster },
 #ifndef MNN_OPENCL_BUFFER_CLOSED
+  { "pool3d_buf", pool3d_buf },
+#endif
+#ifndef MNN_OPENCL_BUFFER_CLOSED
   { "binary_buf", binary_buf },
+#endif
+#ifndef MNN_OPENCL_BUFFER_CLOSED
+  { "conv_3d_tc_halo_buf", conv_3d_tc_halo_buf },
 #endif
   { "layernorm", layernorm },
 #ifndef MNN_OPENCL_BUFFER_CLOSED
@@ -398,10 +410,10 @@ const std::map<std::string, std::string> OpenCLProgramMd5Map =
   { "depthwise_conv2d_buf", "d1c201a09afccebe794d50027acabdc1" },
   { "range_buf", "427ab3d6f9ad0cafd08a0b08264df779" },
   { "linear_attention_buf", "8085150a0989b4c21885422e92720fe9" },
-  { "conv_3d_buf", "a2b1fea387ebf853c3b6f80807aebbcb" },
+  { "conv_3d_buf", "2066dd0fd6a669d19ce92a80e174e49a" },
   { "binary_subgroup_buf", "8444f988543cd4a4d9b124442f02f999" },
-  { "conv_3d_tc_buf", "ad8fc014f07f3cf3cb9a566bc372688c" },
-  { "instancenorm_buf", "010c6c4a087fd4a0c10a2709807eaa08" },
+  { "conv_3d_tc_buf", "4d4f60593cdfdf1063ec9472b0215f26" },
+  { "instancenorm_buf", "8148f8515eae32b81490782b57f95273" },
   { "winogradTransform_buf", "efa5fda527fce5820ba48b90a4707fa7" },
   { "topkv2_buf", "df1be3cf447e7cbf9a0754dc66e7847b" },
   { "reduction_buf", "c16506adcebf7760a1a3c96ce0d386ee" },
@@ -450,7 +462,9 @@ const std::map<std::string, std::string> OpenCLProgramMd5Map =
   { "deconv_3d_buf", "6decd7fa877dc27ed5b2f42ca4e4c49d" },
   { "winogradTransformSource2_5_1", "f0ee12556faf4fe0222e2a4e64c53c5c" },
   { "raster", "0cf8ee1f7927d0027ce0f07ad564266e" },
+  { "pool3d_buf", "13e544b652bc37fdb109f360f9c2195d" },
   { "binary_buf", "6c5ee786c70aa485d9b49368517296e3" },
+  { "conv_3d_tc_halo_buf", "6bf96f32d4e339ef283dd16e14c8ce21" },
   { "layernorm", "bd457b4bd4f3c57818bc17e073b09e74" },
   { "gemm_buf", "b030b6eacaf65a54e8eabee2755f892a" },
   { "softmax_buf", "12052d403f3fa0cdfea2559296e88e6c" },

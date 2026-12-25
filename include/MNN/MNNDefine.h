@@ -72,6 +72,11 @@ MNN_ERROR("Check failed: %s ==> %s\n", #success, #log); \
 #endif
 #define STR_IMP(x) #x
 #define STR(x) STR_IMP(x)
+/* NeuroJSON/MNN: the graph forms a 3D U-Net can be rewritten to at load time:
+ * InstanceNorm with a residual input (CPU, OpenCL), ConvTranspose3D on NC4HW4,
+ * Convolution3D of two inputs concatenated along the channels (OpenCL buffer). */
+#define MNN_SIAM_GRAPH_OPS 1
+
 #define MNN_VERSION_MAJOR 3
 #define MNN_VERSION_MINOR 5
 #define MNN_VERSION_PATCH 0

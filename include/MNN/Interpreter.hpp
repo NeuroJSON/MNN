@@ -118,6 +118,14 @@ public:
      * @return created net if success, NULL otherwise.
      */
     static Interpreter* createFromBuffer(const void* buffer, size_t size);
+    /**
+     * @brief create net from a buffer without copying it.
+     * @param buffer    from MNNMemoryAllocAlign (core/MNNMemoryUtils.h); owned by the net from
+     *                  here on, also when this fails.
+     * @param size      size of the model in it.
+     * @return created net if success, NULL otherwise.
+     */
+    static Interpreter* createFromOwnedBuffer(void* buffer, size_t size);
     ~Interpreter();
 
     /**

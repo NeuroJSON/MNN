@@ -80,6 +80,21 @@ private:
     std::shared_ptr<KernelWrap> mKernelTCNchw = nullptr;   // NCHW (network-input) variant
     std::shared_ptr<cl::Buffer> mKernelBuffer16;
     int mTcBN = 0;
+    // Two inputs (a Concat along the channels, read in place): the channels of the
+    // first one. The tensor-core kernels take both buffers when it is a multiple of
+    // 32; otherwise conv_3d_concat fills mConcat first.
+    int mSplit = 0;
+    bool mTcSplit = false;
+    std::shared_ptr<Tensor> mConcat;
+    // few-channel NCHW input (the network's first convolution), densely packed K
+    std::shared_ptr<KernelWrap> mKernelTCFlat = nullptr;
+    std::shared_ptr<cl::Buffer> mKernelBufferFlat;
+    // 3x3x3 by output bricks or padded slabs with a shared halo
+    // (conv_3d_tc_halo_buf.cl), same weights as mKernelTC. Picks the variant for
+    // the output's size; false where the general kernel is as fast.
+    bool haloKernel(int D, int H, int W);
+    std::shared_ptr<KernelWrap> mKernelTCHalo = nullptr;
+    bool mHaloOk = false;
     std::shared_ptr<KernelWrap> mKernelNC4    = nullptr;
     std::shared_ptr<KernelWrap> mKernelNC4T22 = nullptr;
     std::shared_ptr<KernelWrap> mKernelNCHW   = nullptr;

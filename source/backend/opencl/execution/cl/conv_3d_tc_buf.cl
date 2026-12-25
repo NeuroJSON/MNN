@@ -32,6 +32,24 @@
  * multiple of BK (the input's channel blocks past in_cblock read as 0, the
  * packed weights are 0 there).
  *
+ * Variants of the same GEMM (host-side build options):
+ *
+ *   TC_FLAT_CIN=<Cin>  NCHW input with few channels (a network's first
+ *                      convolution): K = kernel position * Cin + channel is
+ *                      packed densely into BK-wide steps instead of padding
+ *                      every kernel position to BK channels (Cin 1: 1 step
+ *                      instead of 27). Weights W16[Cout/BN][steps][BK][BN],
+ *                      with TC_KH / TC_KW the kernel size.
+ *   TC_DECONV_OC4=<Cout/4>  transposed convolution with kernel == stride and
+ *                      no padding: M = input voxels, N = Kvol * Cout, a 1x1x1
+ *                      GEMM whose output rows are scattered to the Kvol
+ *                      output voxels of each input voxel (TC_SD, TC_SH,
+ *                      TC_SW the stride). out_d/h/w are the input's dims.
+ *   TC_IN2=<blocks>    the input's channels are split over two buffers (a
+ *                      decoder's Concat, read in place): the first <blocks>
+ *                      channel blocks (a multiple of BK / 4) in `input`, the
+ *                      others in `input2`.
+ *
  * Global size (ceil(M/BM) * NT, Cout/BN), local size (NT, 1).
  */
 #ifdef MNN_NV_SM
@@ -167,17 +185,47 @@ static inline void cp_async_wait_all(void) {
 /* the input: NC4DHW4 float4s, or (TC_NCHW_IN) the planar NCHW floats of a
  * network input read in place; in_cb is the channel-block count (NC4DHW4) or
  * the channel count (NCHW) */
+#ifdef TC_FLAT_CIN
+#define TC_NCHW_IN
+#endif
 #ifdef TC_NCHW_IN
 #define TC_INPUT_T float
 #else
 #define TC_INPUT_T float4
 #endif
 
-static inline void load_a(const int s, float4* ra, __global const TC_INPUT_T* restrict input, const int in_cb,
+static inline void load_a(const int s, float4* ra, __global const TC_INPUT_T* restrict input1,
+                          __global const TC_INPUT_T* restrict input2, const int in_cb,
                           const int q0, const bool mvalid, const int iz0, const int iy0, const int ix0,
                           const int in_d, const int in_h, const int in_w, const int in_dhw,
                           const int kvol, const int kh, const int kw) {
+#ifdef TC_FLAT_CIN
+#pragma unroll
+    for (int i = 0; i < QPT; ++i) {
+        float t[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int e  = s * BK + (q0 + i * TPV) * 4 + j;
+            const int kp = e / TC_FLAT_CIN, c = e - kp * TC_FLAT_CIN;
+            const int kz = kp / (TC_KH * TC_KW), kr = kp - kz * TC_KH * TC_KW;
+            const int iz = iz0 + kz, iy = iy0 + kr / TC_KW, ix = ix0 + kr % TC_KW;
+            const bool v = mvalid && kp < kvol && iz >= 0 && iz < in_d && iy >= 0 && iy < in_h && ix >= 0 && ix < in_w;
+            const size_t o = v ? (size_t)c * in_dhw + (iz * in_h + iy) * in_w + ix : 0;
+            const float f = input1[o];
+            t[j] = v ? f : 0.0f;
+        }
+        ra[i] = (float4)(t[0], t[1], t[2], t[3]);
+    }
+#else
     const int cc   = s / kvol;
+#ifdef TC_IN2
+    const bool second = cc * (BK / 4) >= TC_IN2;
+    __global const TC_INPUT_T* restrict input = second ? input2 : input1;
+    const int cb0 = second ? TC_IN2 : 0;
+#else
+    __global const TC_INPUT_T* restrict input = input1;
+    const int cb0 = 0;
+#endif
     const int kpos = s - cc * kvol;
     const int kz   = kpos / (kh * kw);
     const int kr   = kpos - kz * kh * kw;
@@ -188,7 +236,7 @@ static inline void load_a(const int s, float4* ra, __global const TC_INPUT_T* re
     const int sp = (iz * in_h + iy) * in_w + ix;
 #pragma unroll
     for (int i = 0; i < QPT; ++i) {
-        const int cb = cc * (BK / 4) + q0 + i * TPV;
+        const int cb = cc * (BK / 4) + q0 + i * TPV - cb0;
 #if defined(TC_NCHW_IN)
         const size_t o = (size_t)(cb * 4) * in_dhw + sp;
         const int c = cb * 4;
@@ -199,11 +247,12 @@ static inline void load_a(const int s, float4* ra, __global const TC_INPUT_T* re
 #elif defined(TC_PAD_CIN)
         /* Cin % BK != 0 only: the guard costs the other layers ~2x (the
          * loads lose their vectorized form) */
-        ra[i] = (v && cb < in_cb) ? input[(size_t)cb * in_dhw + sp] : (float4)(0.0f);
+        ra[i] = (v && cb + cb0 < in_cb) ? input[(size_t)cb * in_dhw + sp] : (float4)(0.0f);
 #else
         ra[i] = v ? input[(size_t)cb * in_dhw + sp] : (float4)(0.0f);
 #endif
     }
+#endif
 }
 
 static inline void store_a(const float4* ra, __local ushort* as, const int vm, const int q0) {
@@ -267,7 +316,14 @@ void conv_3d_buf_tc(__global const TC_INPUT_T* restrict input,
                     __private const int sw,
                     __private const int pd,
                     __private const int ph,
-                    __private const int pw) {
+                    __private const int pw
+#ifdef TC_IN2
+                    , __global const TC_INPUT_T* restrict input2
+#endif
+                    ) {
+#ifndef TC_IN2
+    __global const TC_INPUT_T* restrict input2 = input;
+#endif
     /* 32-byte aligned: wmma/ldmatrix/cp.async need aligned tile rows, and
      * the compiler would otherwise align a __local ushort[] to 2 bytes */
     __local uint4 smem4[(SMEM + 15) / 16] __attribute__((aligned(32)));
@@ -300,7 +356,9 @@ void conv_3d_buf_tc(__global const TC_INPUT_T* restrict input,
     const int ix0 = ow * sw - pw;
 
     const int kvol   = kd * kh * kw;
-#ifdef TC_NCHW_IN
+#if defined(TC_FLAT_CIN)
+    const int nsteps = (kvol * TC_FLAT_CIN + BK - 1) / BK;
+#elif defined(TC_NCHW_IN)
     const int nsteps = kvol * ((in_cblock + BK - 1) / BK);       /* in_cblock = Cin */
 #else
     const int nsteps = kvol * ((in_cblock * 4 + BK - 1) / BK);
@@ -331,7 +389,7 @@ void conv_3d_buf_tc(__global const TC_INPUT_T* restrict input,
 #endif
 
     /* prologue: step 0 into buffer 0 */
-    load_a(0, ra, input, in_cblock, q0, mvalid, iz0, iy0, ix0, in_d, in_h, in_w, in_dhw, kvol, kh, kw);
+    load_a(0, ra, input, input2, in_cblock, q0, mvalid, iz0, iy0, ix0, in_d, in_h, in_w, in_dhw, kvol, kh, kw);
 #if TC_CPASYNC
     copy_b(wblk, Bs, tid);
 #else
@@ -356,7 +414,7 @@ void conv_3d_buf_tc(__global const TC_INPUT_T* restrict input,
 #else
             load_b(wblk + (size_t)(s + 1) * NBV, rb, tid);
 #endif
-            load_a(s + 1, ra, input, in_cblock, q0, mvalid, iz0, iy0, ix0, in_d, in_h, in_w, in_dhw, kvol, kh, kw);
+            load_a(s + 1, ra, input, input2, in_cblock, q0, mvalid, iz0, iy0, ix0, in_d, in_h, in_w, in_dhw, kvol, kh, kw);
         }
 #pragma unroll
         for (int kk = 0; kk < BK / 16; ++kk) {
@@ -438,7 +496,15 @@ void conv_3d_buf_tc(__global const TC_INPUT_T* restrict input,
         for (int i = 0; i < (BN / 4) / TPV; ++i) {
             const int oq  = q0 + i * TPV;
             const int ocb = nblk * (BN / 4) + oq;
+#ifdef TC_DECONV_OC4
+            const int kp = ocb / TC_DECONV_OC4, oc = ocb - kp * TC_DECONV_OC4;
+            const int kz = kp / (TC_SH * TC_SW), kr = kp - kz * (TC_SH * TC_SW);
+            const int o = ((od * TC_SD + kz) * (out_h * TC_SH) + oh * TC_SH + kr / TC_SW) * (out_w * TC_SW) +
+                          ow * TC_SW + kr % TC_SW;
+            output[(size_t)oc * out_dhw * (TC_SD * TC_SH * TC_SW) + o] = vload4(0, Cs + vm * LDC + oq * 4) + bias[oc];
+#else
             output[(size_t)ocb * out_dhw + m] = vload4(0, Cs + vm * LDC + oq * 4) + bias[ocb];
+#endif
         }
     }
 }
